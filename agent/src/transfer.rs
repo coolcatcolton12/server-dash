@@ -130,6 +130,10 @@ pub async fn export_stream(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/x-tar"),
     );
+    response.headers_mut().insert(
+        "x-transfer-is-dir",
+        HeaderValue::from_static(if is_dir { "true" } else { "false" }),
+    );
     response
 }
 
@@ -237,7 +241,7 @@ async fn run_pull_job(state: AppState, transfer_id: String, req: TransferPullReq
     })
     .await;
 
-    let (dest_dir, server_id_clean) = if req.create_server {
+    let (dest_dir, server_id_clean, target_working_dir, subpath_opt) = if req.create_server {
         let sid = validate_safe_server_id(&req.target_server_id)?;
         if state.processes.get(&sid).await.is_some() {
             return Err(anyhow!("Target server ID '{sid}' already exists on this node"));
@@ -247,7 +251,7 @@ async fn run_pull_job(state: AppState, transfer_id: String, req: TransferPullReq
         tokio::fs::create_dir_all(&dir)
             .await
             .with_context(|| format!("failed creating server dir '{}'", dir.display()))?;
-        (dir, sid)
+        (dir.clone(), sid, dir, None)
     } else {
         let server = state
             .processes
@@ -256,13 +260,8 @@ async fn run_pull_job(state: AppState, transfer_id: String, req: TransferPullReq
             .ok_or_else(|| anyhow!("Unknown target server '{}'", req.target_server_id))?;
         server.ensure_working_dir().await?;
         let working_dir = server.working_dir().await;
-        let subpath = req.target_subpath.as_deref().unwrap_or("");
-        let (_, resolved) = crate::files::resolve_sandboxed_path(&working_dir, subpath, false)
-            .map_err(|(_, json)| anyhow!("{}", json.0.error))?;
-        tokio::fs::create_dir_all(&resolved)
-            .await
-            .with_context(|| format!("failed creating destination dir '{}'", resolved.display()))?;
-        (resolved, req.target_server_id.clone())
+        let subpath = req.target_subpath.as_deref().unwrap_or("").trim().to_string();
+        (working_dir.clone(), req.target_server_id.clone(), working_dir, Some(subpath))
     };
 
     let resp = state
@@ -281,6 +280,35 @@ async fn run_pull_job(state: AppState, transfer_id: String, req: TransferPullReq
             body.chars().take(300).collect::<String>()
         ));
     }
+
+    // If exporting a single file, extract into its parent directory so we don't create a folder named after the file.
+    let source_is_dir = resp
+        .headers()
+        .get("x-transfer-is-dir")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.eq_ignore_ascii_case("true"))
+        .unwrap_or(true);
+
+    let dest_dir = if let Some(subpath) = subpath_opt {
+        let effective_subpath = if !source_is_dir && !subpath.is_empty() {
+            let normalized = subpath.replace('\\', "/");
+            match normalized.trim_end_matches('/').rsplit_once('/') {
+                Some((parent, _)) => parent.to_string(),
+                None => String::new(),
+            }
+        } else {
+            subpath
+        };
+        let (_, resolved) =
+            crate::files::resolve_sandboxed_path(&target_working_dir, &effective_subpath, false)
+                .map_err(|(_, json)| anyhow!("{}", json.0.error))?;
+        tokio::fs::create_dir_all(&resolved)
+            .await
+            .with_context(|| format!("failed creating destination dir '{}'", resolved.display()))?;
+        resolved
+    } else {
+        dest_dir
+    };
 
     update_transfer(&state.transfers, &transfer_id, |st| {
         st.message = "Streaming and extracting files...".to_string();
@@ -351,7 +379,19 @@ async fn run_pull_job(state: AppState, transfer_id: String, req: TransferPullReq
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
+            .map(|exec| {
+                // If an absolute executable lived inside another server folder under /servers/<old>/...,
+                // prefer the transferred copy at <dest_dir>/<name> if it exists.
+                if Path::new(exec).is_absolute() && !Path::new(exec).starts_with(&dest_dir) {
+                    if let Some(fname) = Path::new(exec).file_name() {
+                        let local_candidate = dest_dir.join(fname);
+                        if local_candidate.exists() {
+                            return local_candidate.to_string_lossy().into_owned();
+                        }
+                    }
+                }
+                exec.to_string()
+            })
             .unwrap_or(detected_exec);
         let args = req
             .args
