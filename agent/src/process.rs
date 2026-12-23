@@ -1,18 +1,20 @@
 //! Cross-platform game server process lifecycle manager, log ring buffer, and console broadcaster.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
-use shared::{AgentServerInfo, ConsoleServerMessage, PowerAction, ServerStatus};
+use shared::{
+    AgentServerInfo, ConsoleServerMessage, PowerAction, ServerStatus, UpdateServerConfigRequest,
+};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, Command};
-use tokio::sync::{broadcast, oneshot, Mutex, Notify};
+use tokio::sync::{broadcast, oneshot, Mutex, Notify, RwLock};
 
-use crate::config::ServerConfig;
+use crate::config::{AgentConfig, ServerConfig};
 use crate::metrics::MetricsCollector;
 
 const LOG_RING_CAPACITY: usize = 500;
@@ -45,8 +47,8 @@ impl Default for ServerRuntime {
 
 /// Manages a single configured game server process.
 pub struct ManagedServer {
-    config: ServerConfig,
-    working_dir: PathBuf,
+    id: String,
+    config: RwLock<ServerConfig>,
     runtime: Mutex<ServerRuntime>,
     exit_notify: Arc<Notify>,
     log_buffer: Mutex<VecDeque<String>>,
@@ -55,11 +57,11 @@ pub struct ManagedServer {
 
 impl ManagedServer {
     fn new(config: ServerConfig) -> Arc<Self> {
-        let working_dir = PathBuf::from(&config.working_dir);
+        let id = config.id.clone();
         let (log_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         Arc::new(Self {
-            config,
-            working_dir,
+            id,
+            config: RwLock::new(config),
             runtime: Mutex::new(ServerRuntime::default()),
             exit_notify: Arc::new(Notify::new()),
             log_buffer: Mutex::new(VecDeque::with_capacity(LOG_RING_CAPACITY)),
@@ -68,21 +70,26 @@ impl ManagedServer {
     }
 
     pub fn id(&self) -> &str {
-        &self.config.id
+        &self.id
     }
 
-    pub fn working_dir(&self) -> &Path {
-        &self.working_dir
+    pub async fn working_dir(&self) -> PathBuf {
+        PathBuf::from(&self.config.read().await.working_dir)
+    }
+
+    pub async fn config(&self) -> ServerConfig {
+        self.config.read().await.clone()
     }
 
     /// Ensure the server's configured working directory exists on disk.
     pub async fn ensure_working_dir(&self) -> Result<()> {
-        tokio::fs::create_dir_all(&self.working_dir)
+        let working_dir = self.working_dir().await;
+        tokio::fs::create_dir_all(&working_dir)
             .await
             .with_context(|| {
                 format!(
                     "failed to create working_dir '{}'",
-                    self.working_dir.display()
+                    working_dir.display()
                 )
             })
     }
@@ -103,14 +110,22 @@ impl ManagedServer {
             None => (0.0, 0),
         };
 
+        let cfg = self.config.read().await.clone();
         AgentServerInfo {
-            server_id: self.config.id.clone(),
-            name: self.config.name.clone(),
+            server_id: cfg.id,
+            name: cfg.name,
             status,
             pid,
             cpu_percent,
             ram_mb,
             uptime_secs,
+            working_dir: cfg.working_dir,
+            executable: cfg.executable,
+            args: cfg.args,
+            auto_restart: cfg.auto_restart,
+            loader: cfg.loader,
+            version: cfg.version,
+            port: cfg.port,
         }
     }
 
@@ -146,7 +161,7 @@ impl ManagedServer {
         let stdin = rt
             .stdin
             .as_mut()
-            .ok_or_else(|| anyhow!("server '{}' is not running", self.config.id))?;
+            .ok_or_else(|| anyhow!("server '{}' is not running", self.id))?;
         let payload = format!("{command}\n");
         stdin
             .write_all(payload.as_bytes())
@@ -178,7 +193,7 @@ impl ManagedServer {
             if rt.status != ServerStatus::Offline {
                 return Err(anyhow!(
                     "server '{}' is already {:?}",
-                    self.config.id,
+                    self.id,
                     rt.status
                 ));
             }
@@ -194,9 +209,10 @@ impl ManagedServer {
             return Err(err);
         }
 
-        let mut cmd = Command::new(&self.config.executable);
-        cmd.args(&self.config.args)
-            .current_dir(&self.working_dir)
+        let cfg = self.config.read().await.clone();
+        let mut cmd = Command::new(&cfg.executable);
+        cmd.args(&cfg.args)
+            .current_dir(&cfg.working_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -208,16 +224,13 @@ impl ManagedServer {
                 let mut rt = self.runtime.lock().await;
                 rt.status = ServerStatus::Offline;
                 self.broadcast_status(ServerStatus::Offline);
-                let msg = format!(
-                    "[agent] Failed to spawn '{}': {}",
-                    self.config.executable, err
-                );
+                let msg = format!("[agent] Failed to spawn '{}': {}", cfg.executable, err);
                 drop(rt);
                 self.push_log(msg).await;
                 return Err(err).with_context(|| {
                     format!(
                         "failed to spawn server '{}' executable '{}'",
-                        self.config.id, self.config.executable
+                        self.id, cfg.executable
                     )
                 });
             }
@@ -241,7 +254,7 @@ impl ManagedServer {
         self.broadcast_status(ServerStatus::Running);
         self.push_log(format!(
             "[agent] Started '{}' (pid={})",
-            self.config.name,
+            cfg.name,
             pid.map(|p| p.to_string()).unwrap_or_else(|| "unknown".into())
         ))
         .await;
@@ -282,15 +295,20 @@ impl ManagedServer {
                     Err(err) => format!("[agent] Error waiting on process: {err}"),
                 };
 
-                let should_restart = {
+                let intentional_stop = {
                     let mut rt = srv.runtime.lock().await;
                     rt.status = ServerStatus::Offline;
                     rt.pid = None;
                     rt.started_at = None;
                     rt.stdin = None;
                     rt.kill_tx = None;
-                    srv.config.auto_restart && !rt.intentional_stop
+                    rt.intentional_stop
                 };
+                let (auto_restart, server_name) = {
+                    let cfg = srv.config.read().await;
+                    (cfg.auto_restart, cfg.name.clone())
+                };
+                let should_restart = auto_restart && !intentional_stop;
 
                 srv.broadcast_status(ServerStatus::Offline);
                 srv.push_log(exit_msg).await;
@@ -302,7 +320,7 @@ impl ManagedServer {
 
                 srv.push_log(format!(
                     "[agent] Auto-restarting '{}' in {}s...",
-                    srv.config.name,
+                    server_name,
                     AUTO_RESTART_DELAY.as_secs()
                 ))
                 .await;
@@ -322,7 +340,7 @@ impl ManagedServer {
                         kill_rx = next_kill_rx;
                     }
                     Err(err) => {
-                        tracing::error!("auto-restart failed for '{}': {err:#}", srv.config.id);
+                        tracing::error!("auto-restart failed for '{}': {err:#}", srv.id);
                         break;
                     }
                 }
@@ -457,7 +475,7 @@ where
             Err(err) => {
                 tracing::debug!(
                     "console stream read ended for '{}' (stderr={is_stderr}): {err}",
-                    server.config.id
+                    server.id
                 );
                 break;
             }
@@ -468,36 +486,186 @@ where
 /// Registry of all configured game servers on this agent node.
 #[derive(Clone)]
 pub struct ProcessManager {
-    servers: Arc<HashMap<String, Arc<ManagedServer>>>,
-    order: Arc<Vec<String>>,
+    servers: Arc<RwLock<HashMap<String, Arc<ManagedServer>>>>,
+    order: Arc<RwLock<Vec<String>>>,
+    config_path: PathBuf,
+    config: Arc<RwLock<AgentConfig>>,
 }
 
 impl ProcessManager {
-    pub fn new(configs: Vec<ServerConfig>) -> Self {
+    pub fn new(config_path: PathBuf, config: AgentConfig) -> Self {
         let mut servers = HashMap::new();
-        let mut order = Vec::with_capacity(configs.len());
-        for cfg in configs {
+        let mut order = Vec::with_capacity(config.servers.len());
+        for cfg in &config.servers {
             let id = cfg.id.clone();
             order.push(id.clone());
-            servers.insert(id, ManagedServer::new(cfg));
+            servers.insert(id, ManagedServer::new(cfg.clone()));
         }
         Self {
-            servers: Arc::new(servers),
-            order: Arc::new(order),
+            servers: Arc::new(RwLock::new(servers)),
+            order: Arc::new(RwLock::new(order)),
+            config_path,
+            config: Arc::new(RwLock::new(config)),
         }
     }
 
-    pub fn get(&self, server_id: &str) -> Option<Arc<ManagedServer>> {
-        self.servers.get(server_id).cloned()
+    pub async fn get(&self, server_id: &str) -> Option<Arc<ManagedServer>> {
+        self.servers.read().await.get(server_id).cloned()
     }
 
     pub async fn list_info(&self, metrics: &MetricsCollector) -> Vec<AgentServerInfo> {
-        let mut out = Vec::with_capacity(self.order.len());
-        for id in self.order.iter() {
-            if let Some(srv) = self.servers.get(id) {
-                out.push(srv.info(metrics).await);
-            }
+        let ordered_servers: Vec<Arc<ManagedServer>> = {
+            let order = self.order.read().await;
+            let servers = self.servers.read().await;
+            order
+                .iter()
+                .filter_map(|id| servers.get(id).cloned())
+                .collect()
+        };
+
+        let mut out = Vec::with_capacity(ordered_servers.len());
+        for srv in ordered_servers {
+            out.push(srv.info(metrics).await);
         }
         out
+    }
+
+    pub async fn servers_dir(&self) -> PathBuf {
+        PathBuf::from(&self.config.read().await.servers_dir)
+    }
+
+    pub async fn get_server_config(&self, server_id: &str) -> Option<ServerConfig> {
+        let srv = self.get(server_id).await?;
+        Some(srv.config().await)
+    }
+
+    pub async fn add_server(&self, cfg: ServerConfig) -> Result<Arc<ManagedServer>> {
+        let mut servers = self.servers.write().await;
+        let mut order = self.order.write().await;
+        let mut config_guard = self.config.write().await;
+
+        if servers.contains_key(&cfg.id) {
+            return Err(anyhow!("server '{}' already exists", cfg.id));
+        }
+
+        let mut next_config = config_guard.clone();
+        next_config.servers.push(cfg.clone());
+        crate::config::save(&self.config_path, &next_config)?;
+
+        *config_guard = next_config;
+        let srv = ManagedServer::new(cfg.clone());
+        order.push(cfg.id.clone());
+        servers.insert(cfg.id, Arc::clone(&srv));
+
+        Ok(srv)
+    }
+
+    pub async fn update_server(
+        &self,
+        server_id: &str,
+        req: UpdateServerConfigRequest,
+    ) -> Result<ServerConfig> {
+        let servers = self.servers.read().await;
+        let srv = servers
+            .get(server_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("Unknown server '{server_id}'"))?;
+        drop(servers);
+
+        let mut config_guard = self.config.write().await;
+        let mut next_config = config_guard.clone();
+        let updated = {
+            let entry = next_config
+                .servers
+                .iter_mut()
+                .find(|s| s.id == server_id)
+                .ok_or_else(|| anyhow!("server '{server_id}' not found in config"))?;
+            if let Some(name) = req.name {
+                entry.name = name;
+            }
+            if let Some(executable) = req.executable {
+                entry.executable = executable;
+            }
+            if let Some(args) = req.args {
+                entry.args = args;
+            }
+            if let Some(auto_restart) = req.auto_restart {
+                entry.auto_restart = auto_restart;
+            }
+            if let Some(loader) = req.loader {
+                entry.loader = if loader.trim().is_empty() {
+                    None
+                } else {
+                    Some(loader)
+                };
+            }
+            if let Some(version) = req.version {
+                entry.version = if version.trim().is_empty() {
+                    None
+                } else {
+                    Some(version)
+                };
+            }
+            if let Some(port) = req.port {
+                entry.port = Some(port);
+            }
+            entry.clone()
+        };
+
+        crate::config::save(&self.config_path, &next_config)?;
+        *config_guard = next_config;
+        *srv.config.write().await = updated.clone();
+
+        Ok(updated)
+    }
+
+    pub async fn remove_server(&self, server_id: &str, delete_files: bool) -> Result<()> {
+        let srv = self
+            .get(server_id)
+            .await
+            .ok_or_else(|| anyhow!("Unknown server '{server_id}'"))?;
+        let working_dir = srv.working_dir().await;
+
+        let is_active = {
+            let rt = srv.runtime.lock().await;
+            rt.status != ServerStatus::Offline
+        };
+        if is_active {
+            let _ = srv.stop().await;
+            let still_active = {
+                let rt = srv.runtime.lock().await;
+                rt.status != ServerStatus::Offline
+            };
+            if still_active {
+                let _ = srv.kill().await;
+            }
+        }
+
+        {
+            let mut servers = self.servers.write().await;
+            let mut order = self.order.write().await;
+            let mut config_guard = self.config.write().await;
+
+            let mut next_config = config_guard.clone();
+            next_config.servers.retain(|s| s.id != server_id);
+            crate::config::save(&self.config_path, &next_config)?;
+
+            *config_guard = next_config;
+            order.retain(|id| id != server_id);
+            servers.remove(server_id);
+        }
+
+        if delete_files && tokio::fs::try_exists(&working_dir).await.unwrap_or(false) {
+            tokio::fs::remove_dir_all(&working_dir)
+                .await
+                .with_context(|| {
+                    format!(
+                        "failed to remove working directory '{}'",
+                        working_dir.display()
+                    )
+                })?;
+        }
+
+        Ok(())
     }
 }

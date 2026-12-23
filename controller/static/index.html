@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MCControl — Minecraft Multi-Server Dashboard</title>
+  <title>MCControl — Multi-Node Server Dashboard</title>
 
   <!-- Google Fonts: Roboto & JetBrains Mono -->
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -31,11 +31,11 @@
     <button
       id="btn-overview"
       onclick="selectOverview()"
-      title="All Servers Overview"
+      title="Fleet Overview"
       class="group relative w-11 h-11 rounded-xl flex items-center justify-center transition-all duration-150 border border-transparent hover:bg-elevated text-slate-400 hover:text-white"
     >
       <i data-lucide="layout-grid" class="w-5 h-5"></i>
-      <span class="sr-only">All Servers Overview</span>
+      <span class="sr-only">Fleet Overview</span>
     </button>
 
     <div class="w-8 h-px bg-borderline my-1"></div>
@@ -54,7 +54,7 @@
 
     <button
       onclick="openNewServerModal()"
-      title="Create New Minecraft Server"
+      title="Create / Import Server"
       class="w-11 h-11 rounded-xl bg-panel hover:bg-emerald-500/15 border border-borderline hover:border-emerald-500/50 text-slate-400 hover:text-emerald-400 flex items-center justify-center transition-all duration-150"
     >
       <i data-lucide="plus" class="w-5 h-5"></i>
@@ -71,11 +71,11 @@
   </div>
 
   <!-- CONTEXT MENU (FILE EXPLORER) -->
-  <div id="file-context-menu" class="hidden fixed z-50 w-48 bg-elevated border border-borderline rounded-lg shadow-2xl py-1.5 text-sm text-slate-200"></div>
+  <div id="file-context-menu" class="hidden fixed z-50 w-52 bg-elevated border border-borderline rounded-lg shadow-2xl py-1.5 text-sm text-slate-200"></div>
 
   <!-- MODAL OVERLAY -->
   <div id="modal-overlay" onclick="if(event.target===this) closeModal()" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4">
-    <div id="modal-box" class="bg-panel border border-borderline rounded-xl shadow-2xl w-full max-w-lg overflow-hidden"></div>
+    <div id="modal-box" class="bg-panel border border-borderline rounded-xl shadow-2xl w-full max-w-lg max-h-[90vh] overflow-y-auto"></div>
   </div>
 
   <!-- GLOBAL COMMAND PALETTE (Ctrl+K) -->
@@ -87,7 +87,7 @@
           id="palette-input"
           type="text"
           autocomplete="off"
-          placeholder="Jump to server, switch tab, or run action..."
+          placeholder="Jump to server, node action, or tab..."
           oninput="renderCommandPaletteResults()"
           onkeydown="handlePaletteKeydown(event)"
           class="flex-1 bg-transparent text-sm text-white placeholder-slate-500 focus:outline-none"
@@ -102,8 +102,12 @@
   <div id="toast-container" class="fixed bottom-4 right-4 z-50 flex flex-col gap-2 pointer-events-none max-w-sm w-full"></div>
 
   <!-- ===================================================================== -->
-  <!-- APPLICATION LOGIC & CENTRALIZED ServerAPI                             -->
+  <!-- APPLICATION MODULES (STRICT LOAD ORDER)                               -->
   <!-- ===================================================================== -->
+  <script src="/api.js" defer></script>
+  <script src="/views-mesh.js" defer></script>
+  <script src="/views-files.js" defer></script>
+  <script src="/views-mods.js" defer></script>
   <script src="/app.js" defer></script>
 </body>
 </html>

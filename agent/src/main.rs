@@ -5,8 +5,12 @@ mod config;
 mod files;
 mod metrics;
 mod process;
+mod provisioner;
+mod transfer;
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -18,7 +22,7 @@ use axum::{
     http::StatusCode,
     middleware,
     response::IntoResponse,
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
     Json, Router,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -27,6 +31,7 @@ use shared::{
     PowerActionRequest, PowerActionResponse,
 };
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::RwLock;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -38,6 +43,8 @@ pub struct AppState {
     pub auth_token: Arc<String>,
     pub metrics: MetricsCollector,
     pub processes: ProcessManager,
+    pub transfers: transfer::TransferTracker,
+    pub http: reqwest::Client,
 }
 
 #[tokio::main]
@@ -70,15 +77,34 @@ async fn main() -> Result<()> {
         .parse()
         .with_context(|| format!("invalid bind_addr '{}'", cfg.bind_addr))?;
 
+    let auth_token = Arc::new(cfg.auth_token.clone());
+    let servers_dir = PathBuf::from(&cfg.servers_dir);
+
+    let http = reqwest::Client::builder()
+        .user_agent("ServerDash/0.1 (github.com/coolcatcolton12/server-dash)")
+        .build()
+        .context("failed to build HTTP client")?;
+
     let state = AppState {
-        auth_token: Arc::new(cfg.auth_token),
-        metrics: MetricsCollector::start(),
-        processes: ProcessManager::new(cfg.servers),
+        auth_token,
+        metrics: MetricsCollector::start(servers_dir),
+        processes: ProcessManager::new(cfg_path.clone(), cfg),
+        transfers: Arc::new(RwLock::new(HashMap::new())),
+        http,
     };
 
-    let protected = Router::new()
+    let json_routes = Router::new()
         .route("/agent/metrics", get(get_metrics))
         .route("/agent/servers", get(get_servers))
+        .route("/agent/servers/create", post(provisioner::create_server))
+        .route(
+            "/agent/servers/{server_id}/config",
+            put(provisioner::update_server_config),
+        )
+        .route(
+            "/agent/servers/{server_id}",
+            delete(provisioner::delete_server),
+        )
         .route("/agent/servers/{server_id}/action", post(server_action))
         .route("/agent/servers/{server_id}/console", get(server_console))
         .route("/agent/servers/{server_id}/files", get(files::list_files))
@@ -95,20 +121,53 @@ async fn main() -> Result<()> {
             post(files::write_file),
         )
         .route(
+            "/agent/servers/{server_id}/files/mkdir",
+            post(files::mkdir),
+        )
+        .route(
+            "/agent/servers/{server_id}/files/rename",
+            post(files::rename_path),
+        )
+        .route(
+            "/agent/servers/{server_id}/files/download-url",
+            post(files::download_from_url),
+        )
+        .route(
+            "/agent/servers/{server_id}/transfer/export",
+            get(transfer::export_stream),
+        )
+        .route(
+            "/agent/servers/transfer/pull",
+            post(transfer::pull_transfer),
+        )
+        .route(
+            "/agent/transfers/{transfer_id}",
+            get(transfer::get_transfer),
+        )
+        .layer(DefaultBodyLimit::max(100 * 1024 * 1024));
+
+    let upload_routes = Router::new()
+        .route(
+            "/agent/servers/import-zip",
+            post(provisioner::import_zip_server),
+        )
+        .route(
             "/agent/servers/{server_id}/files/upload",
             post(files::upload_files),
         )
         .route(
-            "/agent/servers/{server_id}/files/mkdir",
-            post(files::mkdir),
+            "/agent/servers/{server_id}/files/upload-zip",
+            post(files::upload_zip),
         )
+        .layer(DefaultBodyLimit::disable());
+
+    let app = Router::new()
+        .merge(json_routes)
+        .merge(upload_routes)
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_bearer_token,
-        ));
-
-    let app = protected
-        .layer(DefaultBodyLimit::max(100 * 1024 * 1024))
+        ))
         .layer(TraceLayer::new_for_http())
         .with_state(state);
 
@@ -117,7 +176,9 @@ async fn main() -> Result<()> {
         .with_context(|| format!("failed to bind agent on {addr}"))?;
     tracing::info!("Agent listening on http://{addr}");
 
-    axum::serve(listener, app).await.context("agent server error")?;
+    axum::serve(listener, app)
+        .await
+        .context("agent server error")?;
     Ok(())
 }
 
@@ -134,7 +195,7 @@ async fn server_action(
     Path(server_id): Path<String>,
     Json(req): Json<PowerActionRequest>,
 ) -> impl IntoResponse {
-    let Some(server) = state.processes.get(&server_id) else {
+    let Some(server) = state.processes.get(&server_id).await else {
         return (
             StatusCode::NOT_FOUND,
             Json(ApiError::new(format!("Unknown server '{server_id}'"))),
@@ -165,7 +226,7 @@ async fn server_console(
     Path(server_id): Path<String>,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
-    let Some(server) = state.processes.get(&server_id) else {
+    let Some(server) = state.processes.get(&server_id).await else {
         return (
             StatusCode::NOT_FOUND,
             Json(ApiError::new(format!("Unknown server '{server_id}'"))),

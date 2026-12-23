@@ -27,6 +27,16 @@ pub struct PasskeyRecord {
     pub passkey: Passkey,
 }
 
+#[derive(Debug, Clone)]
+pub struct NodeRecord {
+    pub id: String,
+    pub name: String,
+    pub role: shared::NodeRole,
+    pub url: String,
+    pub advertise_url: Option<String>,
+    pub token: String,
+}
+
 /// Connect to SQLite and run idempotent schema migrations.
 pub async fn init_db(database_url: &str) -> Result<SqlitePool> {
     let pool = SqlitePoolOptions::new()
@@ -95,6 +105,23 @@ pub async fn init_db(database_url: &str) -> Result<SqlitePool> {
     .execute(&pool)
     .await
     .context("failed to migrate app_meta table")?;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS nodes (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT 'node',
+            url TEXT NOT NULL,
+            advertise_url TEXT,
+            token TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .context("failed to migrate nodes table")?;
 
     Ok(pool)
 }
@@ -332,4 +359,145 @@ pub async fn find_username_by_id(pool: &SqlitePool, user_id: &str) -> Result<Opt
         .await
         .context("failed to look up username by id")?;
     Ok(row.map(|r| r.get("username")))
+}
+
+fn parse_node_role(raw: &str) -> shared::NodeRole {
+    if raw.eq_ignore_ascii_case("host") {
+        shared::NodeRole::Host
+    } else {
+        shared::NodeRole::Node
+    }
+}
+
+fn node_role_str(role: shared::NodeRole) -> &'static str {
+    match role {
+        shared::NodeRole::Host => "host",
+        shared::NodeRole::Node => "node",
+    }
+}
+
+fn decode_node_row(row: &sqlx::sqlite::SqliteRow) -> NodeRecord {
+    let role_str: String = row.get("role");
+    let advertise_url: Option<String> = row.get("advertise_url");
+    NodeRecord {
+        id: row.get("id"),
+        name: row.get("name"),
+        role: parse_node_role(&role_str),
+        url: row.get("url"),
+        advertise_url: advertise_url.filter(|s| !s.trim().is_empty()),
+        token: row.get("token"),
+    }
+}
+
+/// Seed initial nodes from `controller.toml` into SQLite without overwriting existing rows.
+pub async fn seed_nodes_from_config(
+    pool: &SqlitePool,
+    nodes: &[crate::config::NodeConfig],
+) -> Result<()> {
+    let now = Utc::now().to_rfc3339();
+    for node in nodes {
+        let role_str = match node.role.as_deref().map(str::trim) {
+            Some(r) if r.eq_ignore_ascii_case("host") => "host",
+            Some(r) if r.eq_ignore_ascii_case("node") => "node",
+            _ => {
+                let id_lower = node.id.to_ascii_lowercase();
+                let url_lower = node.url.to_ascii_lowercase();
+                if id_lower.contains("host")
+                    || url_lower.contains("127.0.0.1")
+                    || url_lower.contains("localhost")
+                {
+                    "host"
+                } else {
+                    "node"
+                }
+            }
+        };
+
+        let url = node.url.trim().trim_end_matches('/').to_string();
+        let advertise_url = node
+            .advertise_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.trim_end_matches('/').to_string());
+
+        sqlx::query(
+            r#"
+            INSERT OR IGNORE INTO nodes (id, name, role, url, advertise_url, token, created_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "#,
+        )
+        .bind(&node.id)
+        .bind(&node.name)
+        .bind(role_str)
+        .bind(&url)
+        .bind(&advertise_url)
+        .bind(&node.token)
+        .bind(&now)
+        .execute(pool)
+        .await
+        .with_context(|| format!("failed to seed node '{}' from config", node.id))?;
+    }
+    Ok(())
+}
+
+/// Return all registered nodes ordered with `host` nodes first, then alphabetically by `name`.
+pub async fn list_nodes(pool: &SqlitePool) -> Result<Vec<NodeRecord>> {
+    let rows = sqlx::query(
+        r#"
+        SELECT id, name, role, url, advertise_url, token
+        FROM nodes
+        ORDER BY CASE WHEN role = 'host' THEN 0 ELSE 1 END ASC, name ASC
+        "#,
+    )
+    .fetch_all(pool)
+    .await
+    .context("failed to list nodes")?;
+
+    Ok(rows.iter().map(decode_node_row).collect())
+}
+
+/// Fetch a single node record by its ID.
+pub async fn get_node(pool: &SqlitePool, id: &str) -> Result<Option<NodeRecord>> {
+    let row = sqlx::query(
+        "SELECT id, name, role, url, advertise_url, token FROM nodes WHERE id = ?1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+    .with_context(|| format!("failed to get node '{id}'"))?;
+
+    Ok(row.as_ref().map(decode_node_row))
+}
+
+/// Insert a new node record into SQLite.
+pub async fn insert_node(pool: &SqlitePool, record: &NodeRecord) -> Result<()> {
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        r#"
+        INSERT INTO nodes (id, name, role, url, advertise_url, token, created_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        "#,
+    )
+    .bind(&record.id)
+    .bind(&record.name)
+    .bind(node_role_str(record.role))
+    .bind(&record.url)
+    .bind(&record.advertise_url)
+    .bind(&record.token)
+    .bind(&now)
+    .execute(pool)
+    .await
+    .with_context(|| format!("failed to insert node '{}'", record.id))?;
+    Ok(())
+}
+
+/// Delete a node record by ID, returning `true` if a row was removed.
+pub async fn delete_node(pool: &SqlitePool, id: &str) -> Result<bool> {
+    let res = sqlx::query("DELETE FROM nodes WHERE id = ?1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .with_context(|| format!("failed to delete node '{id}'"))?;
+    Ok(res.rows_affected() > 0)
 }

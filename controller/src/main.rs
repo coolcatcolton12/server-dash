@@ -3,6 +3,7 @@
 mod auth;
 mod config;
 mod db;
+mod modrinth;
 mod proxy;
 mod state;
 mod static_files;
@@ -16,7 +17,7 @@ use anyhow::{Context, Result};
 use axum::{
     extract::DefaultBodyLimit,
     middleware,
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
     Router,
 };
 use axum_server::tls_rustls::RustlsConfig;
@@ -81,6 +82,7 @@ async fn main() -> Result<()> {
         })?;
 
     let db_pool = db::init_db(&cfg.database_url).await?;
+    db::seed_nodes_from_config(&db_pool, &cfg.nodes).await?;
     let cookie_key = db::get_or_create_cookie_key(&db_pool).await?;
 
     let rp_origin = Url::parse(&cfg.rp_origin)
@@ -113,9 +115,10 @@ async fn main() -> Result<()> {
         cookie_key,
         pending_reg: Arc::new(RwLock::new(HashMap::new())),
         pending_auth: Arc::new(RwLock::new(HashMap::new())),
+        transfers: Arc::new(RwLock::new(HashMap::new())),
     };
 
-    let app = Router::new()
+    let standard_routes = Router::new()
         // Auth endpoints
         .route("/api/auth/status", get(auth::auth_status))
         .route("/api/auth/setup", post(auth::setup))
@@ -138,8 +141,18 @@ async fn main() -> Result<()> {
             post(auth::passkey_login_finish),
         )
         // Node & server aggregation/control
-        .route("/api/nodes", get(proxy::list_nodes))
+        .route("/api/nodes", get(proxy::list_nodes).post(proxy::add_node))
+        .route("/api/nodes/{node_id}", delete(proxy::delete_node))
+        .route("/api/nodes/{node_id}/servers", post(proxy::create_server))
         .route("/api/servers", get(proxy::list_servers))
+        .route(
+            "/api/servers/{node_id}/{server_id}",
+            delete(proxy::delete_server),
+        )
+        .route(
+            "/api/servers/{node_id}/{server_id}/config",
+            put(proxy::update_server_config),
+        )
         .route(
             "/api/servers/{node_id}/{server_id}/action",
             post(proxy::server_action),
@@ -151,11 +164,7 @@ async fn main() -> Result<()> {
         // Sandboxed file manager proxy
         .route(
             "/api/servers/{node_id}/{server_id}/files",
-            get(proxy::list_files),
-        )
-        .route(
-            "/api/servers/{node_id}/{server_id}/files",
-            delete(proxy::delete_path),
+            get(proxy::list_files).delete(proxy::delete_path),
         )
         .route(
             "/api/servers/{node_id}/{server_id}/files/read",
@@ -166,13 +175,49 @@ async fn main() -> Result<()> {
             post(proxy::write_file),
         )
         .route(
-            "/api/servers/{node_id}/{server_id}/files/upload",
-            post(proxy::upload_files),
+            "/api/servers/{node_id}/{server_id}/files/rename",
+            post(proxy::rename_file),
         )
         .route(
             "/api/servers/{node_id}/{server_id}/files/mkdir",
             post(proxy::mkdir),
         )
+        // Modrinth & loader versions
+        .route("/api/modrinth/search", get(modrinth::search_mods))
+        .route(
+            "/api/servers/{node_id}/{server_id}/mods/modrinth",
+            post(modrinth::install_mod),
+        )
+        .route(
+            "/api/loaders/{loader}/versions",
+            get(modrinth::loader_versions),
+        )
+        // Cross-node transfers
+        .route(
+            "/api/transfers",
+            get(proxy::list_transfers).post(proxy::start_transfer),
+        )
+        .route("/api/transfers/{id}", get(proxy::get_transfer))
+        .layer(DefaultBodyLimit::max(100 * 1024 * 1024));
+
+    let upload_routes = Router::new()
+        .route(
+            "/api/servers/{node_id}/{server_id}/files/upload",
+            post(proxy::upload_files),
+        )
+        .route(
+            "/api/servers/{node_id}/{server_id}/files/upload-zip",
+            post(proxy::upload_zip),
+        )
+        .route(
+            "/api/nodes/{node_id}/servers/import-zip",
+            post(proxy::import_server_zip),
+        )
+        .layer(DefaultBodyLimit::disable());
+
+    let app = Router::new()
+        .merge(standard_routes)
+        .merge(upload_routes)
         // Static assets fallback
         .fallback(static_files::serve_static)
         // Route protection middleware
@@ -180,7 +225,6 @@ async fn main() -> Result<()> {
             state.clone(),
             auth::auth_middleware,
         ))
-        .layer(DefaultBodyLimit::max(100 * 1024 * 1024))
         .layer(TraceLayer::new_for_http())
         .with_state(state);
 

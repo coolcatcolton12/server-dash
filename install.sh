@@ -83,11 +83,7 @@ if [[ "$ROLE" != "host" && "$ROLE" != "node" ]]; then
 fi
 
 if [[ -z "$AGENT_BIND" ]]; then
-  if [[ "$ROLE" == "host" ]]; then
-    AGENT_BIND="127.0.0.1:9090"
-  else
-    AGENT_BIND="0.0.0.0:9090"
-  fi
+  AGENT_BIND="0.0.0.0:9090"
 fi
 
 if [[ -z "$AUTH_TOKEN" ]]; then
@@ -198,6 +194,7 @@ if [[ ! -f "$AGENT_CFG" ]]; then
   $SUDO tee "$AGENT_CFG" >/dev/null <<EOF
 bind_addr = "${AGENT_BIND}"
 auth_token = "${AUTH_TOKEN}"
+servers_dir = "${SERVERS_DIR}"
 
 # Add your game servers below, e.g.:
 # [[servers]]

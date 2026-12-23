@@ -2,12 +2,29 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Host-level CPU and RAM metrics reported by an agent node.
+/// Role of a managed machine in the server mesh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NodeRole {
+    Host,
+    #[default]
+    Node,
+}
+
+/// Host-level CPU, RAM, and disk metrics reported by an agent node.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentHostMetrics {
     pub cpu_percent: f32,
     pub ram_used_mb: u64,
     pub ram_total_mb: u64,
+    #[serde(default)]
+    pub disk_used_gb: f64,
+    #[serde(default)]
+    pub disk_total_gb: f64,
+    #[serde(default)]
+    pub disk_free_gb: f64,
+    #[serde(default)]
+    pub servers_dir: String,
 }
 
 /// Summary status for a managed node returned by `GET /api/nodes`.
@@ -15,10 +32,29 @@ pub struct AgentHostMetrics {
 pub struct NodeInfo {
     pub id: String,
     pub name: String,
+    pub role: NodeRole,
+    pub url: String,
     pub online: bool,
     pub cpu_percent: f32,
     pub ram_used_mb: u64,
     pub ram_total_mb: u64,
+    pub disk_used_gb: f64,
+    pub disk_total_gb: f64,
+    pub disk_free_gb: f64,
+    pub servers_dir: String,
+    pub server_count: usize,
+}
+
+/// Request body for adding a node to the controller mesh via `POST /api/nodes`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddNodeRequest {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+    pub url: String,
+    pub token: String,
+    #[serde(default)]
+    pub role: Option<NodeRole>,
 }
 
 /// Lifecycle state of a managed game server process.
@@ -31,6 +67,33 @@ pub enum ServerStatus {
     Stopping,
 }
 
+/// Supported game server software loaders for automated provisioning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ServerLoader {
+    Vanilla,
+    Paper,
+    Fabric,
+    Forge,
+    Neoforge,
+    Horizon,
+    Custom,
+}
+
+impl ServerLoader {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ServerLoader::Vanilla => "vanilla",
+            ServerLoader::Paper => "paper",
+            ServerLoader::Fabric => "fabric",
+            ServerLoader::Forge => "forge",
+            ServerLoader::Neoforge => "neoforge",
+            ServerLoader::Horizon => "horizon",
+            ServerLoader::Custom => "custom",
+        }
+    }
+}
+
 /// Per-server status reported by an agent on `GET /agent/servers`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentServerInfo {
@@ -41,6 +104,20 @@ pub struct AgentServerInfo {
     pub cpu_percent: f32,
     pub ram_mb: u64,
     pub uptime_secs: u64,
+    #[serde(default)]
+    pub working_dir: String,
+    #[serde(default)]
+    pub executable: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub auto_restart: bool,
+    #[serde(default)]
+    pub loader: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
 }
 
 /// Aggregated per-server status returned by the controller on `GET /api/servers`.
@@ -48,6 +125,7 @@ pub struct AgentServerInfo {
 pub struct AggregatedServerInfo {
     pub node_id: String,
     pub node_name: String,
+    pub node_role: NodeRole,
     pub server_id: String,
     pub name: String,
     pub status: ServerStatus,
@@ -55,6 +133,77 @@ pub struct AggregatedServerInfo {
     pub cpu_percent: f32,
     pub ram_mb: u64,
     pub uptime_secs: u64,
+    #[serde(default)]
+    pub working_dir: String,
+    #[serde(default)]
+    pub executable: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub auto_restart: bool,
+    #[serde(default)]
+    pub loader: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+}
+
+/// Request body for provisioning a new server on a node.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateServerRequest {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+    pub loader: ServerLoader,
+    pub version: String,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub ram_min_mb: Option<u32>,
+    #[serde(default)]
+    pub ram_max_mb: Option<u32>,
+    #[serde(default = "default_true")]
+    pub accept_eula: bool,
+    #[serde(default)]
+    pub auto_restart: bool,
+    #[serde(default)]
+    pub executable: Option<String>,
+    #[serde(default)]
+    pub args: Option<Vec<String>>,
+    #[serde(default)]
+    pub horizon_repo: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Response body returned after provisioning or importing a server.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateServerResponse {
+    pub ok: bool,
+    pub server: AgentServerInfo,
+    pub message: String,
+}
+
+/// Request body for updating a server's launch configuration.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateServerConfigRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub executable: Option<String>,
+    #[serde(default)]
+    pub args: Option<Vec<String>>,
+    #[serde(default)]
+    pub auto_restart: Option<bool>,
+    #[serde(default)]
+    pub loader: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
 }
 
 /// Power action accepted by `POST /api/servers/{node_id}/{server_id}/action`.
@@ -128,6 +277,21 @@ pub struct FileWriteRequest {
     pub content: String,
 }
 
+/// Request body for renaming/moving a file or directory inside a server's sandbox.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenameFileRequest {
+    pub from: String,
+    pub to: String,
+}
+
+/// Request body for downloading an HTTP(S) file directly into a server directory.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadUrlRequest {
+    pub url: String,
+    pub dest_dir: String,
+    pub filename: String,
+}
+
 /// Request body for creating a directory inside a server's working directory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MkdirRequest {
@@ -138,6 +302,118 @@ pub struct MkdirRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileUploadResponse {
     pub uploaded: Vec<String>,
+}
+
+/// Response body returned after uploading and extracting a zip archive.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ZipUploadResponse {
+    pub ok: bool,
+    pub extracted_files: usize,
+    pub path: String,
+}
+
+/// Browser-to-controller request to copy or move a server or path between nodes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferRequest {
+    pub source_node_id: String,
+    pub source_server_id: String,
+    #[serde(default)]
+    pub source_path: Option<String>,
+    pub target_node_id: String,
+    #[serde(default)]
+    pub target_server_id: Option<String>,
+    #[serde(default)]
+    pub new_server_name: Option<String>,
+    #[serde(default)]
+    pub delete_source: bool,
+}
+
+/// Controller-to-target-agent request instructing it to pull a tar stream from the source agent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferPullRequest {
+    pub transfer_id: String,
+    pub source_url: String,
+    pub source_token: String,
+    pub target_server_id: String,
+    #[serde(default)]
+    pub target_name: Option<String>,
+    #[serde(default)]
+    pub target_subpath: Option<String>,
+    #[serde(default)]
+    pub create_server: bool,
+    #[serde(default)]
+    pub executable: Option<String>,
+    #[serde(default)]
+    pub args: Option<Vec<String>>,
+    #[serde(default)]
+    pub auto_restart: Option<bool>,
+    #[serde(default)]
+    pub loader: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+}
+
+/// Execution state of a cross-node transfer job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TransferState {
+    Queued,
+    Running,
+    Completed,
+    Failed,
+}
+
+/// Live status of a cross-node file/server transfer job.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferStatus {
+    pub id: String,
+    pub source_node_id: String,
+    pub source_server_id: String,
+    pub target_node_id: String,
+    pub target_server_id: String,
+    pub source_path: String,
+    pub delete_source: bool,
+    pub state: TransferState,
+    pub bytes_transferred: u64,
+    pub files_transferred: u64,
+    pub message: String,
+}
+
+/// Modrinth search result item returned by `GET /api/modrinth/search`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModrinthProject {
+    pub project_id: String,
+    pub slug: String,
+    pub title: String,
+    pub description: String,
+    pub icon_url: Option<String>,
+    pub downloads: u64,
+    pub author: String,
+    pub categories: Vec<String>,
+    pub versions: Vec<String>,
+}
+
+/// Request body to install a Modrinth project onto a server.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModrinthInstallRequest {
+    pub project_id: String,
+    #[serde(default)]
+    pub loader: Option<String>,
+    #[serde(default)]
+    pub game_version: Option<String>,
+    #[serde(default)]
+    pub dest_dir: Option<String>,
+}
+
+/// Response body returned after installing a Modrinth project.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModrinthInstallResponse {
+    pub ok: bool,
+    pub filename: String,
+    pub dest_dir: String,
+    pub version_number: String,
 }
 
 /// Response body for `GET /api/auth/status`.

@@ -4,11 +4,23 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
+fn default_servers_dir() -> String {
+    "/servers".to_string()
+}
+
+#[cfg(not(unix))]
+fn default_servers_dir() -> String {
+    "./servers".to_string()
+}
+
 /// Top-level configuration loaded from `agent.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentConfig {
     pub bind_addr: String,
     pub auth_token: String,
+    #[serde(default = "default_servers_dir")]
+    pub servers_dir: String,
     #[serde(default)]
     pub servers: Vec<ServerConfig>,
 }
@@ -24,6 +36,12 @@ pub struct ServerConfig {
     pub args: Vec<String>,
     #[serde(default)]
     pub auto_restart: bool,
+    #[serde(default)]
+    pub loader: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
 }
 
 impl Default for AgentConfig {
@@ -31,6 +49,7 @@ impl Default for AgentConfig {
         Self {
             bind_addr: "127.0.0.1:9090".to_string(),
             auth_token: "change-me-secret-token".to_string(),
+            servers_dir: default_servers_dir(),
             servers: vec![ServerConfig {
                 id: "srv-smp".to_string(),
                 name: "Survival SMP".to_string(),
@@ -44,9 +63,49 @@ impl Default for AgentConfig {
                     "nogui".to_string(),
                 ],
                 auto_restart: false,
+                loader: None,
+                version: None,
+                port: None,
             }],
         }
     }
+}
+
+/// Atomically persist `AgentConfig` as pretty TOML by writing a sibling temp file and renaming.
+pub fn save(path: &Path, cfg: &AgentConfig) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create config dir {}", parent.display()))?;
+        }
+    }
+
+    let serialized =
+        toml::to_string_pretty(cfg).context("failed to serialize agent config")?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("agent.toml");
+    let tmp_name = format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4());
+    let tmp_path = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    };
+
+    if let Err(err) = std::fs::write(&tmp_path, serialized) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err)
+            .with_context(|| format!("failed to write temp config {}", tmp_path.display()));
+    }
+
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err)
+            .with_context(|| format!("failed to rename temp config to {}", path.display()));
+    }
+
+    Ok(())
 }
 
 /// Resolve config path from `AGENT_CONFIG` env var, `./agent.toml`, or `./agent/agent.toml`.

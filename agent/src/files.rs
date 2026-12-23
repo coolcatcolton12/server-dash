@@ -8,15 +8,17 @@ use axum::{
     Json,
 };
 use chrono::{DateTime, Utc};
+use futures_util::StreamExt;
 use serde::Deserialize;
 use shared::{
-    ApiError, FileEntry, FileListResponse, FileReadResponse, FileUploadResponse, FileWriteRequest,
-    MkdirRequest,
+    ApiError, DownloadUrlRequest, FileEntry, FileListResponse, FileReadResponse,
+    FileUploadResponse, FileWriteRequest, MkdirRequest, RenameFileRequest, ZipUploadResponse,
 };
+use tokio::io::AsyncWriteExt;
 
 use crate::AppState;
 
-type ApiResult<T> = Result<T, (StatusCode, Json<ApiError>)>;
+pub type ApiResult<T> = Result<T, (StatusCode, Json<ApiError>)>;
 
 #[derive(Debug, Deserialize)]
 pub struct PathQuery {
@@ -154,12 +156,13 @@ async fn get_working_dir(state: &AppState, server_id: &str) -> ApiResult<PathBuf
     let server = state
         .processes
         .get(server_id)
+        .await
         .ok_or_else(|| api_err(StatusCode::NOT_FOUND, format!("Unknown server '{server_id}'")))?;
     server
         .ensure_working_dir()
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
-    Ok(server.working_dir().to_path_buf())
+    Ok(server.working_dir().await)
 }
 
 /// `GET /agent/servers/{server_id}/files?path=`
@@ -303,7 +306,7 @@ pub async fn upload_files(
     }
 
     let mut uploaded = Vec::new();
-    while let Some(field) = multipart
+    while let Some(mut field) = multipart
         .next_field()
         .await
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("Invalid multipart body: {e}")))?
@@ -318,13 +321,43 @@ pub async fn upload_files(
             return Err(api_err(StatusCode::FORBIDDEN, "Path escapes server sandbox"));
         }
 
-        let data = field
-            .bytes()
-            .await
-            .map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("Failed reading upload: {e}")))?;
-        tokio::fs::write(&dest, &data)
-            .await
-            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed saving upload: {e}")))?;
+        let mut file = tokio::fs::File::create(&dest).await.map_err(|e| {
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed creating upload file: {e}"),
+            )
+        })?;
+
+        loop {
+            match field.chunk().await {
+                Ok(Some(chunk)) => {
+                    if let Err(e) = file.write_all(&chunk).await {
+                        drop(file);
+                        let _ = tokio::fs::remove_file(&dest).await;
+                        return Err(api_err(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("Failed writing upload chunk: {e}"),
+                        ));
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&dest).await;
+                    return Err(api_err(
+                        StatusCode::BAD_REQUEST,
+                        format!("Failed reading upload chunk: {e}"),
+                    ));
+                }
+            }
+        }
+
+        file.flush().await.map_err(|e| {
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed flushing upload file: {e}"),
+            )
+        })?;
         uploaded.push(filename);
     }
 
@@ -399,9 +432,512 @@ pub async fn mkdir(
     })))
 }
 
+/// `POST /agent/servers/{server_id}/files/rename`
+pub async fn rename_path(
+    State(state): State<AppState>,
+    AxumPath(server_id): AxumPath<String>,
+    Json(body): Json<RenameFileRequest>,
+) -> ApiResult<Json<serde_json::Value>> {
+    if body.from.trim().is_empty() || body.to.trim().is_empty() {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "Both 'from' and 'to' paths are required",
+        ));
+    }
+
+    let working_dir = get_working_dir(&state, &server_id).await?;
+    let (root, from_target) = resolve_sandboxed_path(&working_dir, &body.from, true)?;
+    let (_, to_target) = resolve_sandboxed_path(&working_dir, &body.to, false)?;
+
+    if from_target == root || to_target == root {
+        return Err(api_err(
+            StatusCode::FORBIDDEN,
+            "Cannot rename server root directory",
+        ));
+    }
+
+    if let Some(parent) = to_target.parent() {
+        if !parent.starts_with(&root) {
+            return Err(api_err(StatusCode::FORBIDDEN, "Path escapes server sandbox"));
+        }
+        tokio::fs::create_dir_all(parent).await.map_err(|e| {
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to create parent directories: {e}"),
+            )
+        })?;
+    }
+
+    tokio::fs::rename(&from_target, &to_target)
+        .await
+        .map_err(|e| {
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to rename path: {e}"),
+            )
+        })?;
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "from": format_display_path(&body.from),
+        "to": format_display_path(&body.to),
+    })))
+}
+
+fn parse_safe_zip_entry_components(
+    raw_name: &str,
+    enclosed: Option<PathBuf>,
+) -> ApiResult<Vec<std::ffi::OsString>> {
+    let normalized = raw_name.replace('\\', "/");
+    if normalized.starts_with('/')
+        || (normalized.len() >= 2
+            && normalized.as_bytes()[1] == b':'
+            && normalized.as_bytes()[0].is_ascii_alphabetic())
+    {
+        return Err(api_err(
+            StatusCode::FORBIDDEN,
+            format!("Unsafe zip entry path: {raw_name}"),
+        ));
+    }
+
+    if enclosed.is_none() {
+        return Err(api_err(
+            StatusCode::FORBIDDEN,
+            format!("Unsafe zip entry path: {raw_name}"),
+        ));
+    }
+
+    let mut comps = Vec::new();
+    for part in normalized.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            return Err(api_err(
+                StatusCode::FORBIDDEN,
+                format!("Zip entry escapes target directory: {raw_name}"),
+            ));
+        }
+        comps.push(std::ffi::OsString::from(part));
+    }
+
+    Ok(comps)
+}
+
+/// Safely extract a zip archive into `dest_dir`, rejecting zip-slip entries and
+/// stripping a single redundant top-level wrapper directory if present.
+pub fn extract_zip_safe(zip_path: &Path, dest_dir: &Path) -> ApiResult<usize> {
+    std::fs::create_dir_all(dest_dir).map_err(|e| {
+        api_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to create extraction directory: {e}"),
+        )
+    })?;
+    let canonical_dest = std::fs::canonicalize(dest_dir).map_err(|e| {
+        api_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to canonicalize extraction directory: {e}"),
+        )
+    })?;
+
+    let file = std::fs::File::open(zip_path).map_err(|e| {
+        api_err(
+            StatusCode::BAD_REQUEST,
+            format!("Failed to open zip archive: {e}"),
+        )
+    })?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("Invalid zip archive: {e}")))?;
+
+    let mut entries: Vec<(usize, Vec<std::ffi::OsString>, bool)> = Vec::with_capacity(archive.len());
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i).map_err(|e| {
+            api_err(
+                StatusCode::BAD_REQUEST,
+                format!("Failed reading zip entry: {e}"),
+            )
+        })?;
+        if entry.is_symlink() {
+            return Err(api_err(
+                StatusCode::FORBIDDEN,
+                format!("Symlinks are not permitted in zip archives: {}", entry.name()),
+            ));
+        }
+        let comps = parse_safe_zip_entry_components(entry.name(), entry.enclosed_name())?;
+        let is_dir = entry.is_dir();
+        entries.push((i, comps, is_dir));
+    }
+
+    // Detect if all non-empty entries share a single top-level directory component.
+    let mut common_top: Option<std::ffi::OsString> = None;
+    let mut valid_wrapper = true;
+    for (_, comps, is_dir) in &entries {
+        if comps.is_empty() {
+            continue;
+        }
+        if comps.len() == 1 && !*is_dir {
+            valid_wrapper = false;
+            break;
+        }
+        match &common_top {
+            None => common_top = Some(comps[0].clone()),
+            Some(first) if first != &comps[0] => {
+                valid_wrapper = false;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let strip_wrapper = valid_wrapper && common_top.is_some();
+
+    let mut extracted_files = 0usize;
+    for (idx, comps, is_dir) in entries {
+        let rel_comps = if strip_wrapper {
+            if comps.len() <= 1 {
+                continue;
+            }
+            &comps[1..]
+        } else {
+            if comps.is_empty() {
+                continue;
+            }
+            &comps[..]
+        };
+
+        let mut target = canonical_dest.clone();
+        for seg in rel_comps {
+            target.push(seg);
+        }
+        if !target.starts_with(&canonical_dest) {
+            return Err(api_err(
+                StatusCode::FORBIDDEN,
+                "Extracted path escapes destination directory",
+            ));
+        }
+
+        if is_dir {
+            std::fs::create_dir_all(&target).map_err(|e| {
+                api_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed creating directory '{}': {e}", target.display()),
+                )
+            })?;
+            let canonical_target = std::fs::canonicalize(&target).map_err(|e| {
+                api_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed verifying directory '{}': {e}", target.display()),
+                )
+            })?;
+            if !canonical_target.starts_with(&canonical_dest) {
+                return Err(api_err(
+                    StatusCode::FORBIDDEN,
+                    "Extracted directory escapes destination directory",
+                ));
+            }
+            continue;
+        }
+
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                api_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed creating parent directory: {e}"),
+                )
+            })?;
+            let canonical_parent = std::fs::canonicalize(parent).map_err(|e| {
+                api_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed verifying parent directory: {e}"),
+                )
+            })?;
+            if !canonical_parent.starts_with(&canonical_dest) {
+                return Err(api_err(
+                    StatusCode::FORBIDDEN,
+                    "Extracted file escapes destination directory",
+                ));
+            }
+        }
+
+        let mut entry = archive.by_index(idx).map_err(|e| {
+            api_err(
+                StatusCode::BAD_REQUEST,
+                format!("Failed reading zip entry: {e}"),
+            )
+        })?;
+        #[cfg(unix)]
+        let unix_mode = entry.unix_mode();
+
+        let mut out_file = std::fs::File::create(&target).map_err(|e| {
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed creating extracted file: {e}"),
+            )
+        })?;
+        std::io::copy(&mut entry, &mut out_file).map_err(|e| {
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed extracting file: {e}"),
+            )
+        })?;
+
+        #[cfg(unix)]
+        if let Some(mode) = unix_mode {
+            use std::os::unix::fs::PermissionsExt;
+            let perm = (mode & 0o777) | 0o600;
+            let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(perm));
+        }
+
+        extracted_files += 1;
+    }
+
+    Ok(extracted_files)
+}
+
+/// `POST /agent/servers/{server_id}/files/upload-zip?path=`
+pub async fn upload_zip(
+    State(state): State<AppState>,
+    AxumPath(server_id): AxumPath<String>,
+    Query(query): Query<PathQuery>,
+    mut multipart: Multipart,
+) -> ApiResult<Json<ZipUploadResponse>> {
+    let working_dir = get_working_dir(&state, &server_id).await?;
+    let (root, dest_dir) = resolve_sandboxed_path(&working_dir, &query.path, false)?;
+    if !dest_dir.starts_with(&root) {
+        return Err(api_err(StatusCode::FORBIDDEN, "Path escapes server sandbox"));
+    }
+
+    if tokio::fs::try_exists(&dest_dir).await.unwrap_or(false) {
+        let meta = tokio::fs::metadata(&dest_dir).await.map_err(|e| {
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed checking target directory: {e}"),
+            )
+        })?;
+        if !meta.is_dir() {
+            return Err(api_err(
+                StatusCode::BAD_REQUEST,
+                "Zip extraction target must be a directory",
+            ));
+        }
+    } else {
+        tokio::fs::create_dir_all(&dest_dir).await.map_err(|e| {
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed creating extraction directory: {e}"),
+            )
+        })?;
+    }
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "server-dash-upload-{}.zip",
+        uuid::Uuid::new_v4()
+    ));
+
+    let mut found_zip = false;
+    while let Some(mut field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("Invalid multipart body: {e}")))?
+    {
+        if !(field.file_name().is_some() || field.name() == Some("file")) {
+            continue;
+        }
+        found_zip = true;
+
+        let stream_res: ApiResult<()> = async {
+            let mut tmp_file = tokio::fs::File::create(&tmp_path).await.map_err(|e| {
+                api_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed creating temp zip file: {e}"),
+                )
+            })?;
+            while let Some(chunk) = field.chunk().await.map_err(|e| {
+                api_err(
+                    StatusCode::BAD_REQUEST,
+                    format!("Failed reading zip upload chunk: {e}"),
+                )
+            })? {
+                tmp_file.write_all(&chunk).await.map_err(|e| {
+                    api_err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("Failed writing temp zip file: {e}"),
+                    )
+                })?;
+            }
+            tmp_file.flush().await.map_err(|e| {
+                api_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed flushing temp zip file: {e}"),
+                )
+            })?;
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = stream_res {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(err);
+        }
+        break;
+    }
+
+    if !found_zip {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "No zip archive field provided in multipart body",
+        ));
+    }
+
+    let tmp_for_extract = tmp_path.clone();
+    let dest_for_extract = dest_dir.clone();
+    let extract_res = tokio::task::spawn_blocking(move || {
+        extract_zip_safe(&tmp_for_extract, &dest_for_extract)
+    })
+    .await;
+
+    let _ = tokio::fs::remove_file(&tmp_path).await;
+
+    let extracted_files = extract_res.map_err(|e| {
+        api_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Zip extraction task failed: {e}"),
+        )
+    })??;
+
+    Ok(Json(ZipUploadResponse {
+        ok: true,
+        extracted_files,
+        path: format_display_path(&query.path),
+    }))
+}
+
+/// `POST /agent/servers/{server_id}/files/download-url`
+pub async fn download_from_url(
+    State(state): State<AppState>,
+    AxumPath(server_id): AxumPath<String>,
+    Json(body): Json<DownloadUrlRequest>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let url = body.url.trim();
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "Download URL must start with http:// or https://",
+        ));
+    }
+
+    let filename = sanitize_upload_filename(&body.filename)?;
+    let working_dir = get_working_dir(&state, &server_id).await?;
+    let (root, dest_dir) = resolve_sandboxed_path(&working_dir, &body.dest_dir, false)?;
+    if !dest_dir.starts_with(&root) {
+        return Err(api_err(StatusCode::FORBIDDEN, "Path escapes server sandbox"));
+    }
+
+    if tokio::fs::try_exists(&dest_dir).await.unwrap_or(false) {
+        let meta = tokio::fs::metadata(&dest_dir).await.map_err(|e| {
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed checking destination directory: {e}"),
+            )
+        })?;
+        if !meta.is_dir() {
+            return Err(api_err(
+                StatusCode::BAD_REQUEST,
+                "Destination path must be a directory",
+            ));
+        }
+    } else {
+        tokio::fs::create_dir_all(&dest_dir).await.map_err(|e| {
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed creating destination directory: {e}"),
+            )
+        })?;
+    }
+
+    let dest_file = dest_dir.join(&filename);
+    if !dest_file.starts_with(&root) {
+        return Err(api_err(StatusCode::FORBIDDEN, "Path escapes server sandbox"));
+    }
+
+    let client = reqwest::Client::builder()
+        .user_agent("ServerDash/0.1")
+        .build()
+        .map_err(|e| {
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed building HTTP client: {e}"),
+            )
+        })?;
+
+    let resp = client.get(url).send().await.map_err(|e| {
+        api_err(
+            StatusCode::BAD_GATEWAY,
+            format!("Failed downloading URL: {e}"),
+        )
+    })?;
+
+    if !resp.status().is_success() {
+        return Err(api_err(
+            StatusCode::BAD_GATEWAY,
+            format!("Remote server returned HTTP {}", resp.status()),
+        ));
+    }
+
+    let mut file = tokio::fs::File::create(&dest_file).await.map_err(|e| {
+        api_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed creating destination file: {e}"),
+        )
+    })?;
+
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(&dest_file).await;
+                return Err(api_err(
+                    StatusCode::BAD_GATEWAY,
+                    format!("Failed reading download stream: {e}"),
+                ));
+            }
+        };
+        if let Err(e) = file.write_all(&chunk).await {
+            drop(file);
+            let _ = tokio::fs::remove_file(&dest_file).await;
+            return Err(api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed writing downloaded file: {e}"),
+            ));
+        }
+    }
+
+    file.flush().await.map_err(|e| {
+        api_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed flushing downloaded file: {e}"),
+        )
+    })?;
+
+    let dir_display = format_display_path(&body.dest_dir);
+    let rel_path = if dir_display.is_empty() {
+        filename.clone()
+    } else {
+        format!("{dir_display}/{filename}")
+    };
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "path": rel_path,
+        "filename": filename,
+    })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn rejects_parent_traversal_and_absolute_paths() {
@@ -433,5 +969,44 @@ mod tests {
         );
         assert!(sanitize_upload_filename("..").is_err());
         assert!(sanitize_upload_filename(".").is_err());
+    }
+
+    #[test]
+    fn extract_zip_safe_rejects_zip_slip_and_strips_single_wrapper() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Zip-slip entry must be rejected without writing outside dest.
+        let evil_zip = tmp.path().join("evil.zip");
+        {
+            let f = std::fs::File::create(&evil_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("../evil.txt", opts).unwrap();
+            zw.write_all(b"pwned").unwrap();
+            zw.finish().unwrap();
+        }
+        let evil_dest = tmp.path().join("evil_dest");
+        assert!(extract_zip_safe(&evil_zip, &evil_dest).is_err());
+        assert!(!tmp.path().join("evil.txt").exists());
+
+        // 2. Single wrapper directory must be stripped cleanly.
+        let wrapped_zip = tmp.path().join("wrapped.zip");
+        {
+            let f = std::fs::File::create(&wrapped_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.add_directory("modpack/", opts).unwrap();
+            zw.start_file("modpack/manifest.json", opts).unwrap();
+            zw.write_all(b"{}").unwrap();
+            zw.start_file("modpack/mods/test.jar", opts).unwrap();
+            zw.write_all(b"jarbytes").unwrap();
+            zw.finish().unwrap();
+        }
+        let wrapped_dest = tmp.path().join("wrapped_dest");
+        let count = extract_zip_safe(&wrapped_zip, &wrapped_dest).unwrap();
+        assert_eq!(count, 2);
+        assert!(wrapped_dest.join("manifest.json").is_file());
+        assert!(wrapped_dest.join("mods/test.jar").is_file());
+        assert!(!wrapped_dest.join("modpack").exists());
     }
 }

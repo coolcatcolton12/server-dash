@@ -377,3 +377,115 @@ Creates a directory (and any missing parent directories inside the sandbox).
 ```json
 { "ok": true, "path": "plugins/my-plugin" }
 ```
+
+### `POST /api/servers/{node_id}/{server_id}/files/rename`
+Renames or moves a file/directory within the sandboxed working directory.
+
+**Request Body:**
+```json
+{ "from": "mods/sodium.jar", "to": "mods/sodium.jar.disabled" }
+```
+**Response `200 OK`:**
+```json
+{ "ok": true, "from": "mods/sodium.jar", "to": "mods/sodium.jar.disabled" }
+```
+
+### `POST /api/servers/{node_id}/{server_id}/files/upload-zip?path=`
+Streams a `.zip` archive to the agent and extracts it safely into the target directory (zip-slip protected; strips a single redundant wrapper folder). No hard 100 MB body cap.
+
+**Response `200 OK`:**
+```json
+{ "ok": true, "extracted_files": 42, "path": "plugins" }
+```
+
+---
+
+## Node Mesh Management
+
+Nodes are persisted in SQLite (`nodes` table) and seeded on startup from `controller.toml` (`INSERT OR IGNORE`).
+
+### `GET /api/nodes`
+Returns all configured Host and Node machines with live CPU, RAM, **storage (`disk_used_gb`, `disk_total_gb`, `disk_free_gb`, `servers_dir`)**, and `server_count`.
+
+### `POST /api/nodes`
+Verifies connectivity and Bearer token against the agent, then adds the node to SQLite. If `url` omits scheme/port (e.g. `192.168.1.108`), defaults to `http://192.168.1.108:9090`.
+
+**Request Body:**
+```json
+{ "name": "Node 108", "url": "192.168.1.108", "token": "<SHARED_TOKEN>", "role": "node" }
+```
+
+### `DELETE /api/nodes/{node_id}`
+Removes a node from the controller mesh.
+
+---
+
+## Automated Server Provisioning & Zip Import
+
+### `GET /api/loaders/{loader}/versions`
+Returns live release versions for `vanilla`, `paper`, `fabric`, `forge`, `neoforge`, `horizon`, or `custom`.
+
+### `POST /api/nodes/{node_id}/servers`
+Downloads and configures a real server directly on the chosen node (`vanilla`, `paper`, `fabric`, `forge`, `neoforge`, `horizon`, or `custom`), registers it in `agent.toml`, and returns `201 Created`.
+
+**Request Body:**
+```json
+{
+  "name": "Creative Fabric",
+  "loader": "fabric",
+  "version": "1.21.4",
+  "port": 25568,
+  "ram_min_mb": 1024,
+  "ram_max_mb": 4096,
+  "accept_eula": true,
+  "auto_restart": false
+}
+```
+
+### `POST /api/nodes/{node_id}/servers/import-zip?name=&loader=&version=&port=`
+Streams a full server `.zip` folder directly to `<servers_dir>/<id>` on the chosen node, auto-detects executable (`horizon-server`, `unix_args.txt`, `fabric.jar`, `paper.jar`, `server.jar`), and registers it in `agent.toml`.
+
+### `PUT /api/servers/{node_id}/{server_id}/config`
+Updates `name`, `executable`, `args`, `auto_restart`, `loader`, `version`, and/or `port` and persists to `agent.toml`.
+
+### `DELETE /api/servers/{node_id}/{server_id}?delete_files=false`
+Stops the server if running, removes it from `agent.toml`, and optionally deletes its working directory.
+
+---
+
+## Modrinth Browser & 1-Click Installer
+
+### `GET /api/modrinth/search?q=&loader=&version=&limit=20`
+Searches Modrinth v2 and returns matching projects (`project_id`, `slug`, `title`, `description`, `icon_url`, `downloads`, `author`, `categories`, `versions`).
+
+### `POST /api/servers/{node_id}/{server_id}/mods/modrinth`
+Resolves the best matching `.jar` release on Modrinth and streams it directly from Modrinth into the server's `mods/` (or `plugins/`) folder on the target node.
+
+**Request Body:**
+```json
+{ "project_id": "AANobbMI", "loader": "fabric", "game_version": "1.21.4" }
+```
+
+---
+
+## Cross-Node File & Server Transfers
+
+### `POST /api/transfers`
+Instructs the target node to pull a streaming `tar` archive directly from the source node over LAN (peer-to-peer, zero controller disk/RAM buffering). Omit `source_path` to transfer the entire server and auto-register it on the target node.
+
+**Request Body:**
+```json
+{
+  "source_node_id": "node-108",
+  "source_server_id": "terratonic",
+  "source_path": null,
+  "target_node_id": "host-187",
+  "new_server_name": "Terratonic",
+  "delete_source": false
+}
+```
+Returns `202 Accepted` with `TransferStatus`.
+
+### `GET /api/transfers` & `GET /api/transfers/{id}`
+Returns live transfer status (`queued` | `running` | `completed` | `failed`), `bytes_transferred`, `files_transferred`, and `message`.
+

@@ -22,7 +22,11 @@ pub struct ControllerConfig {
 pub struct NodeConfig {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub role: Option<String>,
     pub url: String,
+    #[serde(default)]
+    pub advertise_url: Option<String>,
     pub token: String,
 }
 
@@ -38,7 +42,9 @@ impl Default for ControllerConfig {
             nodes: vec![NodeConfig {
                 id: "local".to_string(),
                 name: "Local PC".to_string(),
+                role: Some("host".to_string()),
                 url: "http://127.0.0.1:9090".to_string(),
+                advertise_url: None,
                 token: "change-me-secret-token".to_string(),
             }],
         }

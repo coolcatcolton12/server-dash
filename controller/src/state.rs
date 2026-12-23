@@ -10,7 +10,10 @@ use sqlx::SqlitePool;
 use tokio::sync::RwLock;
 use webauthn_rs::prelude::{PasskeyAuthentication, PasskeyRegistration, Webauthn};
 
-use crate::config::{ControllerConfig, NodeConfig};
+use shared::TransferStatus;
+
+use crate::config::ControllerConfig;
+use crate::db::{self, NodeRecord};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -21,6 +24,7 @@ pub struct AppState {
     pub cookie_key: Key,
     pub pending_reg: Arc<RwLock<HashMap<String, (PasskeyRegistration, Instant)>>>,
     pub pending_auth: Arc<RwLock<HashMap<String, (PasskeyAuthentication, Instant)>>>,
+    pub transfers: Arc<RwLock<HashMap<String, TransferStatus>>>,
 }
 
 impl FromRef<AppState> for Key {
@@ -30,7 +34,14 @@ impl FromRef<AppState> for Key {
 }
 
 impl AppState {
-    pub fn find_node(&self, node_id: &str) -> Option<&NodeConfig> {
-        self.config.nodes.iter().find(|n| n.id == node_id)
+    /// Look up a registered node from SQLite by its ID.
+    pub async fn resolve_node(&self, node_id: &str) -> Option<NodeRecord> {
+        match db::get_node(&self.db, node_id).await {
+            Ok(node) => node,
+            Err(err) => {
+                tracing::warn!("Failed to resolve node '{node_id}': {err:#}");
+                None
+            }
+        }
     }
 }
