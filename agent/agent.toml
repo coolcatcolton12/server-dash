@@ -1,0 +1,10 @@
+bind_addr = "127.0.0.1:9090"
+auth_token = "change-me-secret-token"
+
+[[servers]]
+id = "srv-smp"
+name = "Survival SMP"
+working_dir = "./servers/smp"
+executable = "java"
+args = ["-Xms2G", "-Xmx4G", "-jar", "server.jar", "nogui"]
+auto_restart = false

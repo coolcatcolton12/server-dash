@@ -1,0 +1,12 @@
+bind_addr = "0.0.0.0:8080"
+tls_cert = "certs/cert.pem"
+tls_key = "certs/key.pem"
+rp_id = "dashboard.serv"
+rp_origin = "https://dashboard.serv:8080"
+database_url = "sqlite:controller.db?mode=rwc"
+
+[[nodes]]
+id = "local"
+name = "Local PC"
+url = "http://127.0.0.1:9090"
+token = "change-me-secret-token"

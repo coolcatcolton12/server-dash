@@ -1,0 +1,10 @@
+/target/
+*.db
+*.db-shm
+*.db-wal
+/certs/
+/mkcert/
+/servers/
+.DS_Store
+Thumbs.db
+*.log
