@@ -12,7 +12,8 @@ use axum::{
 use futures_util::StreamExt;
 use serde::Deserialize;
 use shared::{
-    ApiError, CreateServerRequest, CreateServerResponse, ServerLoader, UpdateServerConfigRequest,
+    ApiError, CreateServerRequest, CreateServerResponse, ServerLoader, ServerStatus,
+    UpdateServerConfigRequest, UpdateServerRequest, UpdateServerResponse,
 };
 use tokio::io::AsyncWriteExt;
 
@@ -178,13 +179,32 @@ async fn resolve_mojang_latest_release(http: &reqwest::Client) -> ApiResult<(Str
     Ok((latest, manifest))
 }
 
-async fn provision_vanilla(
+async fn backup_if_exists(path: &Path) -> ApiResult<()> {
+    if tokio::fs::try_exists(path).await.unwrap_or(false) {
+        let mut bak_os = path.as_os_str().to_os_string();
+        bak_os.push(".bak");
+        let bak_path = PathBuf::from(bak_os);
+        tokio::fs::copy(path, &bak_path).await.map_err(|e| {
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!(
+                    "Failed backing up '{}' to '{}': {e}",
+                    path.display(),
+                    bak_path.display()
+                ),
+            )
+        })?;
+    }
+    Ok(())
+}
+
+async fn install_vanilla_jar(
     http: &reqwest::Client,
     dir: &Path,
     version: &str,
-    ram_min: u32,
-    ram_max: u32,
-) -> ApiResult<(String, String, Vec<String>)> {
+    jar_name: &str,
+    backup_existing: bool,
+) -> ApiResult<String> {
     let (latest_rel, manifest) = resolve_mojang_latest_release(http).await?;
     let target_ver = if version.trim().is_empty() || version.eq_ignore_ascii_case("latest") {
         latest_rel
@@ -215,7 +235,31 @@ async fn provision_vanilla(
             )
         })?;
 
-    download_to_file(http, &server_url, &dir.join("server.jar")).await?;
+    let dest = dir.join(jar_name);
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent).await.map_err(|e| {
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed creating jar parent directory: {e}"),
+            )
+        })?;
+    }
+    if backup_existing {
+        backup_if_exists(&dest).await?;
+    }
+    download_to_file(http, &server_url, &dest).await?;
+
+    Ok(target_ver)
+}
+
+async fn provision_vanilla(
+    http: &reqwest::Client,
+    dir: &Path,
+    version: &str,
+    ram_min: u32,
+    ram_max: u32,
+) -> ApiResult<(String, String, Vec<String>)> {
+    let target_ver = install_vanilla_jar(http, dir, version, "server.jar", false).await?;
 
     Ok((
         target_ver,
@@ -250,13 +294,13 @@ struct PaperApplication {
     name: String,
 }
 
-async fn provision_paper(
+async fn install_paper_jar(
     http: &reqwest::Client,
     dir: &Path,
     version: &str,
-    ram_min: u32,
-    ram_max: u32,
-) -> ApiResult<(String, String, Vec<String>)> {
+    jar_name: &str,
+    backup_existing: bool,
+) -> ApiResult<String> {
     let target_ver = if version.trim().is_empty() || version.eq_ignore_ascii_case("latest") {
         let proj: PaperProjectResponse =
             fetch_json(http, "https://api.papermc.io/v2/projects/paper").await?;
@@ -301,7 +345,31 @@ async fn provision_paper(
         "https://api.papermc.io/v2/projects/paper/versions/{target_ver}/builds/{}/downloads/{app_name}",
         latest_build.build
     );
-    download_to_file(http, &jar_url, &dir.join("paper.jar")).await?;
+    let dest = dir.join(jar_name);
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent).await.map_err(|e| {
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed creating jar parent directory: {e}"),
+            )
+        })?;
+    }
+    if backup_existing {
+        backup_if_exists(&dest).await?;
+    }
+    download_to_file(http, &jar_url, &dest).await?;
+
+    Ok(target_ver)
+}
+
+async fn provision_paper(
+    http: &reqwest::Client,
+    dir: &Path,
+    version: &str,
+    ram_min: u32,
+    ram_max: u32,
+) -> ApiResult<(String, String, Vec<String>)> {
+    let target_ver = install_paper_jar(http, dir, version, "paper.jar", false).await?;
 
     Ok((
         target_ver,
@@ -333,13 +401,13 @@ struct FabricInstallerEntry {
     stable: bool,
 }
 
-async fn provision_fabric(
+async fn install_fabric_jar(
     http: &reqwest::Client,
     dir: &Path,
     version: &str,
-    ram_min: u32,
-    ram_max: u32,
-) -> ApiResult<(String, String, Vec<String>)> {
+    jar_name: &str,
+    backup_existing: bool,
+) -> ApiResult<String> {
     let target_ver = if version.trim().is_empty() || version.eq_ignore_ascii_case("latest") {
         let games: Vec<FabricGameVersion> =
             fetch_json(http, "https://meta.fabricmc.net/v2/versions/game").await?;
@@ -389,7 +457,31 @@ async fn provision_fabric(
     let jar_url = format!(
         "https://meta.fabricmc.net/v2/versions/loader/{target_ver}/{loader_ver}/{installer_ver}/server/jar"
     );
-    download_to_file(http, &jar_url, &dir.join("fabric-server.jar")).await?;
+    let dest = dir.join(jar_name);
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent).await.map_err(|e| {
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed creating jar parent directory: {e}"),
+            )
+        })?;
+    }
+    if backup_existing {
+        backup_if_exists(&dest).await?;
+    }
+    download_to_file(http, &jar_url, &dest).await?;
+
+    Ok(target_ver)
+}
+
+async fn provision_fabric(
+    http: &reqwest::Client,
+    dir: &Path,
+    version: &str,
+    ram_min: u32,
+    ram_max: u32,
+) -> ApiResult<(String, String, Vec<String>)> {
+    let target_ver = install_fabric_jar(http, dir, version, "fabric-server.jar", false).await?;
 
     Ok((
         target_ver,
@@ -437,7 +529,8 @@ async fn run_java_installer(dir: &Path, installer_name: &str) -> ApiResult<()> {
     Ok(())
 }
 
-/// Recursively locate `target_filename` inside `search_root`, returning its path relative to `server_dir` with `/` separators.
+/// Recursively locate `target_filename` inside `search_root`, picking the newest by mtime
+/// and returning its path relative to `server_dir` with `/` separators.
 fn find_relative_file(
     server_dir: &Path,
     search_root: &Path,
@@ -447,29 +540,44 @@ fn find_relative_file(
         return None;
     }
     let mut stack = vec![search_root.to_path_buf()];
+    let mut best: Option<(std::time::SystemTime, String)> = None;
     while let Some(dir) = stack.pop() {
-        let entries = std::fs::read_dir(&dir).ok()?;
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
                 stack.push(path);
             } else if path.file_name().and_then(|n| n.to_str()) == Some(target_filename) {
                 if let Ok(rel) = path.strip_prefix(server_dir) {
-                    return Some(rel.to_string_lossy().replace('\\', "/"));
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    let mtime = entry
+                        .metadata()
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                    let replace = match &best {
+                        None => true,
+                        Some((best_time, best_str)) => {
+                            (mtime, &rel_str) > (*best_time, best_str)
+                        }
+                    };
+                    if replace {
+                        best = Some((mtime, rel_str));
+                    }
                 }
             }
         }
     }
-    None
+    best.map(|(_, rel)| rel)
 }
 
-async fn provision_forge(
+async fn install_forge_server(
     http: &reqwest::Client,
     dir: &Path,
     version: &str,
-    ram_min: u32,
-    ram_max: u32,
-) -> ApiResult<(String, String, Vec<String>)> {
+) -> ApiResult<(String, String)> {
     let target_ver = if version.trim().is_empty() || version.eq_ignore_ascii_case("latest") {
         resolve_mojang_latest_release(http).await?.0
     } else {
@@ -494,13 +602,27 @@ async fn provision_forge(
             )
         })?;
 
+    let installer_name = format!("forge-{target_ver}-{forge_ver}-installer.jar");
     let installer_url = format!(
-        "https://maven.minecraftforge.net/net/minecraftforge/forge/{target_ver}-{forge_ver}/forge-{target_ver}-{forge_ver}-installer.jar"
+        "https://maven.minecraftforge.net/net/minecraftforge/forge/{target_ver}-{forge_ver}/{installer_name}"
     );
-    let installer_path = dir.join("forge-installer.jar");
+    let installer_path = dir.join(&installer_name);
     download_to_file(http, &installer_url, &installer_path).await?;
-    run_java_installer(dir, "forge-installer.jar").await?;
+    let run_res = run_java_installer(dir, &installer_name).await;
     let _ = tokio::fs::remove_file(&installer_path).await;
+    run_res?;
+
+    Ok((target_ver, forge_ver))
+}
+
+async fn provision_forge(
+    http: &reqwest::Client,
+    dir: &Path,
+    version: &str,
+    ram_min: u32,
+    ram_max: u32,
+) -> ApiResult<(String, String, Vec<String>)> {
+    let (target_ver, _forge_ver) = install_forge_server(http, dir, version).await?;
 
     let forge_lib = dir.join("libraries/net/minecraftforge/forge");
     if let Some(rel_args) = find_relative_file(dir, &forge_lib, "unix_args.txt") {
@@ -554,13 +676,11 @@ fn neoforge_prefix(mc_ver: &str) -> String {
     }
 }
 
-async fn provision_neoforge(
+async fn install_neoforge_server(
     http: &reqwest::Client,
     dir: &Path,
     version: &str,
-    ram_min: u32,
-    ram_max: u32,
-) -> ApiResult<(String, String, Vec<String>)> {
+) -> ApiResult<(String, String)> {
     let resp: NeoforgeVersionsResponse = fetch_json(
         http,
         "https://maven.neoforged.net/api/maven/versions/releases/net/neoforged/neoforge",
@@ -594,13 +714,33 @@ async fn provision_neoforge(
         )
     })?;
 
+    let installer_name = format!("neoforge-{chosen_nf}-installer.jar");
     let installer_url = format!(
-        "https://maven.neoforged.net/releases/net/neoforged/neoforge/{chosen_nf}/neoforge-{chosen_nf}-installer.jar"
+        "https://maven.neoforged.net/releases/net/neoforged/neoforge/{chosen_nf}/{installer_name}"
     );
-    let installer_path = dir.join("neoforge-installer.jar");
+    let installer_path = dir.join(&installer_name);
     download_to_file(http, &installer_url, &installer_path).await?;
-    run_java_installer(dir, "neoforge-installer.jar").await?;
+    let run_res = run_java_installer(dir, &installer_name).await;
     let _ = tokio::fs::remove_file(&installer_path).await;
+    run_res?;
+
+    let resolved_ver = if target_ver.is_empty() || target_ver.eq_ignore_ascii_case("latest") {
+        chosen_nf.clone()
+    } else {
+        target_ver
+    };
+
+    Ok((resolved_ver, chosen_nf))
+}
+
+async fn provision_neoforge(
+    http: &reqwest::Client,
+    dir: &Path,
+    version: &str,
+    ram_min: u32,
+    ram_max: u32,
+) -> ApiResult<(String, String, Vec<String>)> {
+    let (resolved_ver, _chosen_nf) = install_neoforge_server(http, dir, version).await?;
 
     let nf_lib = dir.join("libraries/net/neoforged/neoforge");
     let rel_args = find_relative_file(dir, &nf_lib, "unix_args.txt").ok_or_else(|| {
@@ -609,12 +749,6 @@ async fn provision_neoforge(
             "NeoForge installer completed, but unix_args.txt was not generated",
         )
     })?;
-
-    let resolved_ver = if target_ver.is_empty() || target_ver.eq_ignore_ascii_case("latest") {
-        chosen_nf
-    } else {
-        target_ver
-    };
 
     Ok((
         resolved_ver,
@@ -950,6 +1084,128 @@ async fn provision_horizon(
         bin_path.to_string_lossy().into_owned(),
         vec!["start".to_string(), "--dir".to_string(), ".".to_string()],
     ))
+}
+
+async fn update_horizon_binary(
+    http: &reqwest::Client,
+    dir: &Path,
+    horizon_repo: Option<&str>,
+) -> ApiResult<String> {
+    let raw_repo = horizon_repo
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Far-Beyond-Dev/Horizon");
+    let repo = validate_github_repo(raw_repo)?;
+
+    let release = fetch_github_release(http, repo).await?;
+    let asset = select_horizon_asset(&release.assets).ok_or_else(|| {
+        api_err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "No prebuilt Horizon binary asset found for {}/{} in '{repo}' release '{}'.",
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                release.tag_name
+            ),
+        )
+    })?;
+
+    let staging_dir = std::env::temp_dir().join(format!("horizon-update-{}", uuid::Uuid::new_v4()));
+    tokio::fs::create_dir_all(&staging_dir).await.map_err(|e| {
+        api_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed creating Horizon staging directory: {e}"),
+        )
+    })?;
+
+    let lower_name = asset.name.to_ascii_lowercase();
+    let download_path = staging_dir.join(&asset.name);
+    let stage_res: ApiResult<PathBuf> = async {
+        download_to_file(http, &asset.browser_download_url, &download_path).await?;
+
+        if lower_name.ends_with(".tar.gz") || lower_name.ends_with(".tgz") {
+            let src = download_path.clone();
+            let dst = staging_dir.clone();
+            let res = tokio::task::spawn_blocking(move || extract_targz_safe(&src, &dst))
+                .await
+                .map_err(|e| {
+                    api_err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("Extract join error: {e}"),
+                    )
+                })?;
+            let _ = tokio::fs::remove_file(&download_path).await;
+            res.map_err(|msg| api_err(StatusCode::BAD_GATEWAY, msg))?;
+            find_horizon_binary(&staging_dir).ok_or_else(|| {
+                api_err(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "Downloaded Horizon asset '{}' did not contain a 'horizon-server' binary",
+                        asset.name
+                    ),
+                )
+            })
+        } else if lower_name.ends_with(".zip") {
+            let src = download_path.clone();
+            let dst = staging_dir.clone();
+            let res =
+                tokio::task::spawn_blocking(move || crate::files::extract_zip_safe(&src, &dst))
+                    .await
+                    .map_err(|e| {
+                        api_err(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("Extract join error: {e}"),
+                        )
+                    })?;
+            let _ = tokio::fs::remove_file(&download_path).await;
+            res?;
+            find_horizon_binary(&staging_dir).ok_or_else(|| {
+                api_err(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "Downloaded Horizon asset '{}' did not contain a 'horizon-server' binary",
+                        asset.name
+                    ),
+                )
+            })
+        } else {
+            Ok(download_path.clone())
+        }
+    }
+    .await;
+
+    let staged_bin = match stage_res {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+            return Err(e);
+        }
+    };
+
+    let dest_bin = find_horizon_binary(dir).unwrap_or_else(|| {
+        if cfg!(windows) {
+            dir.join("horizon-server.exe")
+        } else {
+            dir.join("horizon-server")
+        }
+    });
+
+    if let Err(e) = backup_if_exists(&dest_bin).await {
+        let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+        return Err(e);
+    }
+
+    let copy_res = tokio::fs::copy(&staged_bin, &dest_bin).await;
+    let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+    copy_res.map_err(|e| {
+        api_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed replacing Horizon binary '{}': {e}", dest_bin.display()),
+        )
+    })?;
+
+    mark_executable(&dest_bin);
+    Ok(release.tag_name)
 }
 
 fn jvm_jar_args(ram_min: u32, ram_max: u32, jar_name: &str) -> Vec<String> {
@@ -1487,4 +1743,256 @@ pub async fn delete_server(
             .into_response(),
         Err(e) => api_err(StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(),
     }
+}
+
+fn parse_loader_str(raw: &str) -> Option<ServerLoader> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "vanilla" => Some(ServerLoader::Vanilla),
+        "paper" => Some(ServerLoader::Paper),
+        "fabric" => Some(ServerLoader::Fabric),
+        "forge" => Some(ServerLoader::Forge),
+        "neoforge" => Some(ServerLoader::Neoforge),
+        "horizon" => Some(ServerLoader::Horizon),
+        "custom" => Some(ServerLoader::Custom),
+        _ => None,
+    }
+}
+
+fn detect_target_jar(args: &[String], default_jar: &str) -> String {
+    for pair in args.windows(2) {
+        if pair[0] == "-jar" {
+            let candidate = pair[1].trim();
+            if !candidate.is_empty()
+                && Path::new(candidate)
+                    .components()
+                    .all(|c| matches!(c, Component::CurDir | Component::Normal(_)))
+            {
+                return candidate.to_string();
+            }
+        }
+    }
+    default_jar.to_string()
+}
+
+fn replace_unix_args_arg(
+    current_args: &[String],
+    prefix: &str,
+    rel_args: &str,
+) -> Option<Vec<String>> {
+    let mut new_args = current_args.to_vec();
+    let mut replaced = false;
+    for arg in &mut new_args {
+        let norm = arg.replace('\\', "/");
+        if norm.starts_with(prefix) && norm.ends_with("/unix_args.txt") {
+            *arg = format!("@{rel_args}");
+            replaced = true;
+        }
+    }
+    if replaced && new_args != current_args {
+        Some(new_args)
+    } else {
+        None
+    }
+}
+
+/// `POST /agent/servers/{server_id}/update`
+pub async fn update_server(
+    State(state): State<AppState>,
+    AxumPath(server_id): AxumPath<String>,
+    Json(req): Json<UpdateServerRequest>,
+) -> impl IntoResponse {
+    let Some(server) = state.processes.get(&server_id).await else {
+        return api_err(
+            StatusCode::NOT_FOUND,
+            format!("Unknown server '{server_id}'"),
+        )
+        .into_response();
+    };
+
+    let current_info = server.info(&state.metrics).await;
+    if current_info.status != ServerStatus::Offline {
+        return api_err(StatusCode::CONFLICT, "Stop the server before updating").into_response();
+    }
+
+    if let Err(e) = server.ensure_working_dir().await {
+        return api_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response();
+    }
+
+    let cfg = server.config().await;
+    let working_dir = server.working_dir().await;
+    let detect = crate::detect::detect_server_metadata(&working_dir, &cfg.executable, &cfg.args);
+    let previous_version = cfg.version.clone().or(detect.version.clone());
+
+    let loader = match req.loader {
+        Some(l) => l,
+        None => {
+            let raw_loader = cfg.loader.as_deref().or(detect.loader.as_deref());
+            match raw_loader.and_then(parse_loader_str) {
+                Some(l) => l,
+                None => {
+                    return api_err(
+                        StatusCode::BAD_REQUEST,
+                        "Could not determine server loader; provide 'loader' explicitly",
+                    )
+                    .into_response();
+                }
+            }
+        }
+    };
+
+    if loader == ServerLoader::Custom {
+        return api_err(
+            StatusCode::BAD_REQUEST,
+            "Cannot automatically update a 'custom' server loader",
+        )
+        .into_response();
+    }
+
+    let update_res: ApiResult<(String, Option<Vec<String>>)> = async {
+        match loader {
+            ServerLoader::Vanilla => {
+                let target_jar = detect_target_jar(&cfg.args, "server.jar");
+                let ver =
+                    install_vanilla_jar(&state.http, &working_dir, &req.version, &target_jar, true)
+                        .await?;
+                Ok((ver, None))
+            }
+            ServerLoader::Paper => {
+                let target_jar = detect_target_jar(&cfg.args, "paper.jar");
+                let ver =
+                    install_paper_jar(&state.http, &working_dir, &req.version, &target_jar, true)
+                        .await?;
+                Ok((ver, None))
+            }
+            ServerLoader::Fabric => {
+                let target_jar = detect_target_jar(&cfg.args, "fabric-server.jar");
+                let ver =
+                    install_fabric_jar(&state.http, &working_dir, &req.version, &target_jar, true)
+                        .await?;
+                Ok((ver, None))
+            }
+            ServerLoader::Forge => {
+                let (target_ver, forge_ver) =
+                    install_forge_server(&state.http, &working_dir, &req.version).await?;
+                let exact_rel =
+                    format!("libraries/net/minecraftforge/forge/{target_ver}-{forge_ver}/unix_args.txt");
+                let forge_lib = working_dir.join("libraries/net/minecraftforge/forge");
+                let rel_args = if working_dir.join(&exact_rel).is_file() {
+                    Some(exact_rel)
+                } else {
+                    find_relative_file(&working_dir, &forge_lib, "unix_args.txt")
+                };
+
+                let new_args_opt = if let Some(rel) = rel_args {
+                    replace_unix_args_arg(&cfg.args, "@libraries/net/minecraftforge/forge/", &rel)
+                } else if working_dir.join("run.sh").exists()
+                    || find_first_matching_jar(&working_dir, &["forge-", "minecraft_server"])
+                        .is_some()
+                {
+                    None
+                } else {
+                    return Err(api_err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Forge installer completed, but no unix_args.txt, run.sh, or server jar was found",
+                    ));
+                };
+                Ok((target_ver, new_args_opt))
+            }
+            ServerLoader::Neoforge => {
+                let (resolved_ver, chosen_nf) =
+                    install_neoforge_server(&state.http, &working_dir, &req.version).await?;
+                let exact_rel =
+                    format!("libraries/net/neoforged/neoforge/{chosen_nf}/unix_args.txt");
+                let nf_lib = working_dir.join("libraries/net/neoforged/neoforge");
+                let rel_args = if working_dir.join(&exact_rel).is_file() {
+                    exact_rel
+                } else {
+                    find_relative_file(&working_dir, &nf_lib, "unix_args.txt").ok_or_else(|| {
+                        api_err(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "NeoForge installer completed, but unix_args.txt was not generated",
+                        )
+                    })?
+                };
+                let new_args_opt =
+                    replace_unix_args_arg(&cfg.args, "@libraries/net/neoforged/neoforge/", &rel_args);
+                Ok((resolved_ver, new_args_opt))
+            }
+            ServerLoader::Horizon => {
+                let resolved_ver = update_horizon_binary(
+                    &state.http,
+                    &working_dir,
+                    req.horizon_repo.as_deref(),
+                )
+                .await?;
+                Ok((resolved_ver, None))
+            }
+            ServerLoader::Custom => unreachable!(),
+        }
+    }
+    .await;
+
+    let (resolved_version, new_args_opt) = match update_res {
+        Ok(res) => res,
+        Err(err_resp) => return err_resp.into_response(),
+    };
+
+    if let Err(e) = state
+        .processes
+        .update_server(
+            &server_id,
+            UpdateServerConfigRequest {
+                loader: Some(loader.as_str().to_string()),
+                version: Some(resolved_version.clone()),
+                args: new_args_opt,
+                ..Default::default()
+            },
+        )
+        .await
+    {
+        return api_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Server files updated, but failed saving config: {e:#}"),
+        )
+        .into_response();
+    }
+
+    let updated_info = match state.processes.get(&server_id).await {
+        Some(m) => m.info(&state.metrics).await,
+        None => {
+            return api_err(
+                StatusCode::NOT_FOUND,
+                format!("Unknown server '{server_id}'"),
+            )
+            .into_response();
+        }
+    };
+
+    let message = match &previous_version {
+        Some(prev) => format!(
+            "Updated {} server '{}' from {} to {}",
+            loader.as_str(),
+            cfg.name,
+            prev,
+            resolved_version
+        ),
+        None => format!(
+            "Updated {} server '{}' to {}",
+            loader.as_str(),
+            cfg.name,
+            resolved_version
+        ),
+    };
+
+    (
+        StatusCode::OK,
+        Json(UpdateServerResponse {
+            ok: true,
+            server: updated_info,
+            previous_version,
+            new_version: resolved_version,
+            message,
+        }),
+    )
+        .into_response()
 }

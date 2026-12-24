@@ -118,7 +118,8 @@ fn select_disk<'a>(disks: &'a Disks, servers_dir: &Path) -> Option<&'a sysinfo::
 }
 
 fn capture_snapshot(sys: &System, disks: &Disks, servers_dir: &Path) -> MetricsSnapshot {
-    let cpu_percent = (sys.global_cpu_usage() * 10.0).round() / 10.0;
+    let cpu_percent = (sys.global_cpu_usage().clamp(0.0, 100.0) * 10.0).round() / 10.0;
+    let num_cpus = sys.cpus().len().max(1) as f32;
     let ram_used_mb = sys.used_memory() / (1024 * 1024);
     let ram_total_mb = sys.total_memory() / (1024 * 1024);
 
@@ -138,7 +139,7 @@ fn capture_snapshot(sys: &System, disks: &Disks, servers_dir: &Path) -> MetricsS
 
     let mut processes = HashMap::new();
     for (pid, proc_info) in sys.processes() {
-        let p_cpu = (proc_info.cpu_usage() * 10.0).round() / 10.0;
+        let p_cpu = ((proc_info.cpu_usage() / num_cpus).clamp(0.0, 100.0) * 10.0).round() / 10.0;
         let p_ram_mb = proc_info.memory() / (1024 * 1024);
         processes.insert(pid.as_u32(), (p_cpu, p_ram_mb));
     }

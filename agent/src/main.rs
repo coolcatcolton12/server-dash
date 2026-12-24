@@ -2,7 +2,9 @@
 
 mod auth;
 mod config;
+mod detect;
 mod files;
+mod mc_ping;
 mod metrics;
 mod process;
 mod provisioner;
@@ -102,12 +104,20 @@ async fn main() -> Result<()> {
             put(provisioner::update_server_config),
         )
         .route(
+            "/agent/servers/{server_id}/update",
+            post(provisioner::update_server),
+        )
+        .route(
             "/agent/servers/{server_id}",
             delete(provisioner::delete_server),
         )
         .route("/agent/servers/{server_id}/action", post(server_action))
         .route("/agent/servers/{server_id}/console", get(server_console))
         .route("/agent/servers/{server_id}/files", get(files::list_files))
+        .route(
+            "/agent/servers/{server_id}/files/hashes",
+            get(files::hash_files),
+        )
         .route(
             "/agent/servers/{server_id}/files",
             delete(files::delete_path),

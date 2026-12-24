@@ -8,6 +8,10 @@
     errorByServer: {},      // serverKey -> string | null
     filter: '',
     uploadProgress: null,   // { pct, label } | null
+    // Modrinth updates state
+    updatesByKey: {},       // `${serverKey}::${folder}` -> ModUpdateCheckResponse
+    checkingUpdates: false,
+    applyingUpdates: false,
     // Modrinth state
     mrQuery: '',
     mrLoaderByServer: {},   // serverKey -> 'fabric' | 'forge' | 'neoforge' | 'paper' | 'purpur'
@@ -115,6 +119,14 @@
     const allFiles = modsState.entriesByServer[cacheKey] || [];
     const q = modsState.filter.trim().toLowerCase();
     const list = q ? allFiles.filter((f) => f.name.toLowerCase().includes(q)) : allFiles;
+    const updateResp = modsState.updatesByKey[cacheKey] || null;
+    const updateItems = Array.isArray(updateResp?.items) ? updateResp.items : [];
+    const updateMap = {};
+    updateItems.forEach((item) => {
+      if (item && item.filename) updateMap[item.filename] = item;
+    });
+    const availableUpdates = updateItems.filter((item) => item.status === 'update_available');
+    const targetLabel = [updateResp?.loader || mrLoader, updateResp?.game_version || mrVersion].filter(Boolean).join(' ');
 
     main.innerHTML = `
       <div class="h-full overflow-y-auto p-4 sm:p-6 max-w-7xl mx-auto">
@@ -136,6 +148,16 @@
                     <button type="button" onclick="switchModsFolder('${f}')" class="px-2.5 py-1 rounded-md transition-colors ${folder === f ? 'bg-elevated text-emerald-400 font-semibold' : 'text-slate-400 hover:text-white'}">${f}</button>
                   `).join('')}
                 </div>
+                <button
+                  type="button"
+                  onclick="checkModsForUpdates()"
+                  ${modsState.checkingUpdates || modsState.applyingUpdates ? 'disabled' : ''}
+                  title="Check Modrinth for updates"
+                  class="px-2.5 py-1.5 rounded-lg bg-panel hover:bg-elevated border border-borderline text-xs text-slate-200 inline-flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  <i data-lucide="${modsState.checkingUpdates ? 'loader-2' : 'sparkles'}" class="w-3.5 h-3.5 text-amber-400 ${modsState.checkingUpdates ? 'animate-spin' : ''}"></i>
+                  <span>${modsState.checkingUpdates ? 'Checking...' : 'Check Updates'}</span>
+                </button>
                 <button type="button" onclick="refreshModsFolder()" title="Refresh" class="p-1.5 rounded-lg bg-panel hover:bg-elevated border border-borderline text-slate-300">
                   <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
                 </button>
@@ -174,6 +196,24 @@
               <input type="text" value="${esc(modsState.filter)}" oninput="updateModsFilter(this.value)" placeholder="Filter installed files in /${esc(folder)}..." class="w-full bg-panel border border-borderline rounded-lg pl-9 pr-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500" />
             </div>
 
+            ${availableUpdates.length ? `
+              <div class="bg-amber-500/10 border border-amber-500/30 rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
+                <div class="flex items-center gap-2 text-xs text-amber-200 min-w-0">
+                  <i data-lucide="arrow-up-circle" class="w-4 h-4 text-amber-400 shrink-0"></i>
+                  <span class="truncate"><span class="font-semibold">${availableUpdates.length}</span> update(s) available${targetLabel ? ` for <span class="font-mono text-amber-100">${esc(targetLabel)}</span>` : ''}</span>
+                </div>
+                <button
+                  type="button"
+                  onclick="applyAllModUpdates()"
+                  ${modsState.applyingUpdates ? 'disabled' : ''}
+                  class="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 transition-colors"
+                >
+                  <i data-lucide="${modsState.applyingUpdates ? 'loader-2' : 'download'}" class="w-3.5 h-3.5 ${modsState.applyingUpdates ? 'animate-spin' : ''}"></i>
+                  <span>${modsState.applyingUpdates ? 'Updating...' : `Update All (${availableUpdates.length})`}</span>
+                </button>
+              </div>
+            ` : ''}
+
             <!-- Installed Files List -->
             <div class="bg-panel border border-borderline rounded-xl divide-y divide-borderline">
               ${modsState.loadingByServer[sKey] ? `
@@ -187,6 +227,23 @@
                 const disabled = file.name.toLowerCase().endsWith('.disabled');
                 const canToggle = isToggleableExtension(file.name);
                 const sizeStr = window.formatBytes(file.size_bytes || 0);
+                const upd = updateMap[file.name] || null;
+                const safeArg = esc(file.name.replace(/\\/g, '\\\\').replace(/'/g, "\\'"));
+                const verFallback = updateResp?.game_version || mrVersion || 'target';
+                let statusBadge = '';
+                if (upd) {
+                  if (upd.status === 'update_available') {
+                    const currV = upd.current_version || '?';
+                    const nextV = upd.latest_version || '?';
+                    statusBadge = `<span class="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[10px] font-mono">${esc(currV)} &rarr; ${esc(nextV)}</span>`;
+                  } else if (upd.status === 'up_to_date') {
+                    statusBadge = `<span class="px-1.5 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-[10px] font-mono">Up to date</span>`;
+                  } else if (upd.status === 'incompatible') {
+                    statusBadge = `<span class="px-1.5 py-0.5 rounded bg-slate-500/15 border border-slate-500/30 text-slate-300 text-[10px] font-mono">No build for ${esc(verFallback)}</span>`;
+                  } else if (upd.status === 'not_on_modrinth') {
+                    statusBadge = `<span class="px-1.5 py-0.5 rounded bg-canvas border border-borderline text-slate-500 text-[10px] font-mono">Local</span>`;
+                  }
+                }
                 return `
                   <div class="p-3.5 flex items-center justify-between gap-3 ${disabled ? 'opacity-60' : ''}">
                     <div class="flex items-center gap-3 min-w-0">
@@ -194,15 +251,30 @@
                         <i data-lucide="package" class="w-4 h-4"></i>
                       </div>
                       <div class="min-w-0">
-                        <p class="text-xs font-mono font-semibold text-white truncate">${esc(file.name)}</p>
+                        <div class="flex items-center gap-2 flex-wrap">
+                          <p class="text-xs font-mono font-semibold text-white truncate">${esc(file.name)}</p>
+                          ${statusBadge}
+                        </div>
                         <p class="text-[11px] font-mono text-slate-400 mt-0.5">${sizeStr}${disabled ? ' • Disabled' : ''}</p>
                       </div>
                     </div>
                     <div class="flex items-center gap-2.5 shrink-0">
+                      ${upd && upd.status === 'update_available' ? `
+                        <button
+                          type="button"
+                          onclick="applySingleModUpdate('${safeArg}')"
+                          ${modsState.applyingUpdates ? 'disabled' : ''}
+                          class="px-2 py-1 rounded-md bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-200 text-[11px] font-medium inline-flex items-center gap-1 disabled:opacity-50"
+                          title="Update ${esc(file.name)} to ${esc(upd.latest_version || 'latest')}"
+                        >
+                          <i data-lucide="arrow-up-circle" class="w-3 h-3"></i>
+                          <span>Update</span>
+                        </button>
+                      ` : ''}
                       ${canToggle ? `
                         <button
                           type="button"
-                          onclick="toggleModFile('${esc(file.name)}')"
+                          onclick="toggleModFile('${safeArg}')"
                           class="w-10 h-5 rounded-full relative transition-colors ${disabled ? 'bg-slate-700' : 'bg-emerald-500'}"
                           title="${disabled ? 'Enable' : 'Disable'}"
                         >
@@ -211,7 +283,7 @@
                       ` : ''}
                       <button
                         type="button"
-                        onclick="deleteModFile('${esc(file.name)}')"
+                        onclick="deleteModFile('${safeArg}')"
                         class="p-1.5 rounded-md bg-rose-500/10 hover:bg-rose-500/20 text-rose-400"
                         title="Delete file"
                       >
@@ -369,6 +441,7 @@
         `${folder}/${targetName}`
       );
       window.showToast(`${targetName} (${isDisabled ? 'enabled' : 'disabled'})`, 'info');
+      delete modsState.updatesByKey[`${window.serverKey(srv)}::${folder}`];
       await loadModsFolder(srv, true);
     } catch (err) {
       window.showToast(err.message || 'Failed to toggle file', 'error');
@@ -382,6 +455,7 @@
     try {
       await window.BackendAPI.deleteFile(srv.node_id, srv.server_id, `${folder}/${filename}`);
       window.showToast(`Deleted ${filename}`, 'info');
+      delete modsState.updatesByKey[`${window.serverKey(srv)}::${folder}`];
       await loadModsFolder(srv, true);
     } catch (err) {
       window.showToast(err.message || 'Failed to delete file', 'error');
@@ -401,6 +475,7 @@
         renderModsView();
       });
       window.showToast(`Uploaded ${fileList.length} file(s) to /${folder}`, 'success');
+      delete modsState.updatesByKey[`${window.serverKey(srv)}::${folder}`];
       await loadModsFolder(srv, true);
     } catch (err) {
       window.showToast(err.message || 'Upload failed', 'error');
@@ -460,6 +535,7 @@
         dest_dir: folder,
       });
       window.showToast(`Installed ${resp.filename || 'mod'} (${resp.version_number || ''})`, 'success');
+      delete modsState.updatesByKey[`${sKey}::${folder}`];
       await loadModsFolder(srv, true);
     } catch (err) {
       window.showToast(err.message || 'Modrinth install failed', 'error');
@@ -467,6 +543,116 @@
       modsState.mrInstallingId = null;
       renderModsView();
     }
+  }
+
+  async function checkModsForUpdates() {
+    const srv = window.getActiveServer();
+    if (!srv || modsState.checkingUpdates || modsState.applyingUpdates) return;
+    const sKey = window.serverKey(srv);
+    const folder = getTargetFolder(srv);
+    const cacheKey = `${sKey}::${folder}`;
+    const mrLoader = (document.getElementById('mr-loader')?.value || modsState.mrLoaderByServer[sKey] || defaultModrinthLoader(srv)).trim() || null;
+    const mrVersion = (document.getElementById('mr-version')?.value ?? modsState.mrVersionByServer[sKey] ?? srv.version ?? '').trim() || null;
+
+    modsState.checkingUpdates = true;
+    renderModsView();
+
+    try {
+      const resp = await window.BackendAPI.checkModUpdates(srv.node_id, srv.server_id, {
+        folder,
+        loader: mrLoader,
+        game_version: mrVersion,
+      });
+      modsState.updatesByKey[cacheKey] = resp;
+      const items = Array.isArray(resp?.items) ? resp.items : [];
+      const avail = items.filter((i) => i.status === 'update_available').length;
+      if (avail > 0) {
+        window.showToast(`Found ${avail} mod update(s) in /${folder}`, 'info');
+      } else {
+        window.showToast(`No pending updates found in /${folder}`, 'success');
+      }
+    } catch (err) {
+      window.showToast(err.message || 'Failed to check mod updates', 'error');
+    } finally {
+      modsState.checkingUpdates = false;
+      if (window.state.activeServerKey === sKey && window.state.activeTab === 'mods') {
+        renderModsView();
+      }
+    }
+  }
+
+  async function applyModUpdateEntries(srv, folder, cacheKey, entries) {
+    if (!entries.length || modsState.applyingUpdates) return;
+    const sKey = window.serverKey(srv);
+    modsState.applyingUpdates = true;
+    renderModsView();
+
+    try {
+      const resp = await window.BackendAPI.applyModUpdates(srv.node_id, srv.server_id, {
+        folder,
+        updates: entries,
+      });
+      const updated = Array.isArray(resp?.updated) ? resp.updated : [];
+      const failed = Array.isArray(resp?.failed) ? resp.failed : [];
+      if (updated.length && !failed.length) {
+        window.showToast(`Updated ${updated.length} mod(s)`, 'success');
+      } else if (updated.length && failed.length) {
+        window.showToast(`Updated ${updated.length} mod(s); ${failed.length} failed (${failed.join(', ')})`, 'warn');
+      } else if (failed.length) {
+        window.showToast(`Failed to update: ${failed.join(', ')}`, 'error');
+      } else {
+        window.showToast('No mods were updated', 'info');
+      }
+      delete modsState.updatesByKey[cacheKey];
+      await loadModsFolder(srv, true);
+    } catch (err) {
+      window.showToast(err.message || 'Failed to apply mod updates', 'error');
+    } finally {
+      modsState.applyingUpdates = false;
+      if (window.state.activeServerKey === sKey && window.state.activeTab === 'mods') {
+        renderModsView();
+      }
+    }
+  }
+
+  async function applySingleModUpdate(filename) {
+    const srv = window.getActiveServer();
+    if (!srv) return;
+    const sKey = window.serverKey(srv);
+    const folder = getTargetFolder(srv);
+    const cacheKey = `${sKey}::${folder}`;
+    const items = modsState.updatesByKey[cacheKey]?.items || [];
+    const item = items.find((i) => i.filename === filename && i.status === 'update_available');
+    if (!item || !item.latest_filename || !item.download_url) {
+      window.showToast('No downloadable update found for this file', 'warn');
+      return;
+    }
+    await applyModUpdateEntries(srv, folder, cacheKey, [{
+      old_filename: item.filename,
+      new_filename: item.latest_filename,
+      download_url: item.download_url,
+    }]);
+  }
+
+  async function applyAllModUpdates() {
+    const srv = window.getActiveServer();
+    if (!srv) return;
+    const sKey = window.serverKey(srv);
+    const folder = getTargetFolder(srv);
+    const cacheKey = `${sKey}::${folder}`;
+    const items = modsState.updatesByKey[cacheKey]?.items || [];
+    const entries = items
+      .filter((i) => i.status === 'update_available' && i.latest_filename && i.download_url)
+      .map((i) => ({
+        old_filename: i.filename,
+        new_filename: i.latest_filename,
+        download_url: i.download_url,
+      }));
+    if (!entries.length) {
+      window.showToast('No applicable updates available', 'info');
+      return;
+    }
+    await applyModUpdateEntries(srv, folder, cacheKey, entries);
   }
 
   window.renderModsView = renderModsView;
@@ -480,4 +666,7 @@
   window.handleModsFileUpload = handleModsFileUpload;
   window.submitModrinthSearch = submitModrinthSearch;
   window.installModrinthProject = installModrinthProject;
+  window.checkModsForUpdates = checkModsForUpdates;
+  window.applySingleModUpdate = applySingleModUpdate;
+  window.applyAllModUpdates = applyAllModUpdates;
 })();

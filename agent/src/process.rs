@@ -30,6 +30,12 @@ struct ServerRuntime {
     stdin: Option<ChildStdin>,
     kill_tx: Option<oneshot::Sender<()>>,
     intentional_stop: bool,
+    tps: Option<f32>,
+    last_lag_at: Option<Instant>,
+    players_online: u32,
+    max_players: Option<u32>,
+    last_ping_at: Option<Instant>,
+    ping_version: Option<String>,
 }
 
 impl Default for ServerRuntime {
@@ -41,6 +47,12 @@ impl Default for ServerRuntime {
             stdin: None,
             kill_tx: None,
             intentional_stop: false,
+            tps: None,
+            last_lag_at: None,
+            players_online: 0,
+            max_players: None,
+            last_ping_at: None,
+            ping_version: None,
         }
     }
 }
@@ -96,13 +108,70 @@ impl ManagedServer {
 
     /// Return current status and resource usage for this server.
     pub async fn info(&self, metrics: &MetricsCollector) -> AgentServerInfo {
-        let (status, pid, uptime_secs) = {
+        let cfg = self.config.read().await.clone();
+        let wd_clone = PathBuf::from(&cfg.working_dir);
+        let exe_clone = cfg.executable.clone();
+        let args_clone = cfg.args.clone();
+        let detected = tokio::task::spawn_blocking(move || {
+            crate::detect::detect_server_metadata(&wd_clone, &exe_clone, &args_clone)
+        })
+        .await
+        .unwrap_or_default();
+
+        let effective_port = cfg.port.or(detected.port);
+
+        let (status, pid, uptime_secs, should_ping) = {
+            let mut rt = self.runtime.lock().await;
+            let uptime = rt.started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+            let mut need_ping = false;
+
+            if rt.status == ServerStatus::Running {
+                if let (Some(lag_at), Some(t)) = (rt.last_lag_at, rt.tps) {
+                    if lag_at.elapsed() > Duration::from_secs(12) && t < 20.0 {
+                        let recovered = ((t + 0.5).min(20.0) * 10.0).round() / 10.0;
+                        rt.tps = Some(recovered);
+                        if recovered >= 20.0 {
+                            rt.last_lag_at = None;
+                        }
+                    }
+                }
+                if effective_port.is_some()
+                    && rt
+                        .last_ping_at
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(4))
+                {
+                    need_ping = true;
+                }
+            }
+
+            (rt.status, rt.pid, uptime, need_ping)
+        };
+
+        if status == ServerStatus::Running && should_ping {
+            if let Some(port) = effective_port {
+                let ping = crate::mc_ping::ping_local_mc(port).await;
+                let mut rt = self.runtime.lock().await;
+                if rt.status == ServerStatus::Running {
+                    rt.last_ping_at = Some(Instant::now());
+                    if let Some(ping) = ping {
+                        rt.players_online = ping.players_online;
+                        rt.max_players = Some(ping.max_players);
+                        if let Some(ver) = ping.version_name {
+                            rt.ping_version = Some(ver);
+                        }
+                    }
+                }
+            }
+        }
+
+        let (tps, players_online, rt_max_players, ping_version) = {
             let rt = self.runtime.lock().await;
-            let uptime = rt
-                .started_at
-                .map(|t| t.elapsed().as_secs())
-                .unwrap_or(0);
-            (rt.status, rt.pid, uptime)
+            (
+                rt.tps,
+                rt.players_online,
+                rt.max_players,
+                rt.ping_version.clone(),
+            )
         };
 
         let (cpu_percent, ram_mb) = match pid {
@@ -110,7 +179,6 @@ impl ManagedServer {
             None => (0.0, 0),
         };
 
-        let cfg = self.config.read().await.clone();
         AgentServerInfo {
             server_id: cfg.id,
             name: cfg.name,
@@ -123,14 +191,22 @@ impl ManagedServer {
             executable: cfg.executable,
             args: cfg.args,
             auto_restart: cfg.auto_restart,
-            loader: cfg.loader,
-            version: cfg.version,
-            port: cfg.port,
+            loader: cfg.loader.or(detected.loader),
+            version: cfg.version.or(detected.version).or(ping_version),
+            port: effective_port,
+            ram_min_mb: detected.ram_min_mb,
+            ram_max_mb: detected.ram_max_mb,
+            tps,
+            players_online,
+            max_players: rt_max_players.or(detected.max_players).unwrap_or(20),
         }
     }
 
     /// Push a log line into the 500-line ring buffer and broadcast it to live subscribers.
     async fn push_log(&self, line: String) {
+        if !line.starts_with("[stderr]") && !line.starts_with("[agent]") {
+            self.apply_log_telemetry(&line).await;
+        }
         {
             let mut buf = self.log_buffer.lock().await;
             if buf.len() >= LOG_RING_CAPACITY {
@@ -139,6 +215,29 @@ impl ManagedServer {
             buf.push_back(line.clone());
         }
         let _ = self.log_tx.send(ConsoleServerMessage::Log { line });
+    }
+
+    async fn apply_log_telemetry(&self, line: &str) {
+        let parsed = parse_log_telemetry(line);
+        if parsed.is_empty() {
+            return;
+        }
+        let mut rt = self.runtime.lock().await;
+        if let Some(tps) = parsed.tps {
+            rt.tps = Some(tps);
+            if parsed.is_lag {
+                rt.last_lag_at = Some(Instant::now());
+            } else if tps >= 20.0 {
+                rt.last_lag_at = None;
+            }
+        }
+        if parsed.player_delta > 0 {
+            rt.players_online = rt.players_online.saturating_add(parsed.player_delta as u32);
+        } else if parsed.player_delta < 0 {
+            rt.players_online = rt
+                .players_online
+                .saturating_sub((-parsed.player_delta) as u32);
+        }
     }
 
     fn broadcast_status(&self, status: ServerStatus) {
@@ -302,6 +401,10 @@ impl ManagedServer {
                     rt.started_at = None;
                     rt.stdin = None;
                     rt.kill_tx = None;
+                    rt.tps = None;
+                    rt.last_lag_at = None;
+                    rt.players_online = 0;
+                    rt.last_ping_at = None;
                     rt.intentional_stop
                 };
                 let (auto_restart, server_name) = {
@@ -667,5 +770,123 @@ impl ProcessManager {
         }
 
         Ok(())
+    }
+}
+
+#[derive(Default)]
+struct LogTelemetry {
+    tps: Option<f32>,
+    is_lag: bool,
+    player_delta: i32,
+}
+
+impl LogTelemetry {
+    fn is_empty(&self) -> bool {
+        self.tps.is_none() && self.player_delta == 0
+    }
+}
+
+fn parse_log_telemetry(raw_line: &str) -> LogTelemetry {
+    let clean = crate::detect::strip_ansi(raw_line);
+    let mut out = LogTelemetry::default();
+
+    let tps_slice = clean
+        .find("TPS from last 1m, 5m, 15m:")
+        .map(|idx| &clean[idx + "TPS from last 1m, 5m, 15m:".len()..])
+        .or_else(|| clean.find("TPS:").map(|idx| &clean[idx + "TPS:".len()..]));
+
+    if let Some(after_colon) = tps_slice {
+        if let Some(val) = extract_first_float(after_colon) {
+            out.tps = Some(val.clamp(0.0, 20.0));
+        }
+    } else if let Some(lag_idx) = clean.find("Can't keep up!") {
+        if let Some(ms) = extract_running_ms(&clean[lag_idx..]) {
+            let est = (20.0 * 50.0 / (50.0 + (ms as f32 / 100.0))).clamp(1.0, 19.9);
+            out.tps = Some(est);
+            out.is_lag = true;
+        }
+    } else if clean.contains("Done (") || clean.contains("Listening on") {
+        out.tps = Some(20.0);
+    }
+
+    if clean.contains("joined the game") {
+        out.player_delta += 1;
+    }
+    if clean.contains("left the game") {
+        out.player_delta -= 1;
+    }
+
+    out
+}
+
+fn extract_first_float(text: &str) -> Option<f32> {
+    let mut started = false;
+    let mut seen_dot = false;
+    let mut buf = String::new();
+
+    for ch in text.chars() {
+        if ch.is_ascii_digit() {
+            started = true;
+            buf.push(ch);
+        } else if ch == '.' && started && !seen_dot {
+            seen_dot = true;
+            buf.push(ch);
+        } else if started {
+            break;
+        }
+    }
+
+    if buf.is_empty() {
+        None
+    } else {
+        buf.trim_end_matches('.').parse::<f32>().ok()
+    }
+}
+
+fn extract_running_ms(text: &str) -> Option<u64> {
+    let idx = text.find("Running ")?;
+    let after = text[idx + "Running ".len()..].trim_start();
+    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let rest = after[digits.len()..].trim_start();
+    if rest.starts_with("ms") {
+        digits.parse::<u64>().ok()
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_tps_and_lag_and_player_logs() {
+        let t1 = parse_log_telemetry(
+            "[12:00:00 INFO]: TPS from last 1m, 5m, 15m: \x1b[32m*19.8, 20.0, 20.0",
+        );
+        assert_eq!(t1.tps, Some(19.8));
+        assert!(!t1.is_lag);
+
+        let t2 = parse_log_telemetry("[12:00:01 INFO]: TPS: 21.5");
+        assert_eq!(t2.tps, Some(20.0));
+
+        let t3 = parse_log_telemetry(
+            "[12:00:02 WARN]: Can't keep up! Is the server overloaded? Running 2500ms or 50 ticks behind",
+        );
+        assert!(t3.is_lag);
+        let tps3 = t3.tps.unwrap();
+        assert!((tps3 - (20.0 * 50.0 / 75.0)).abs() < 0.01);
+
+        let t4 = parse_log_telemetry("[12:00:03 INFO]: Done (3.412s)! For help, type \"help\"");
+        assert_eq!(t4.tps, Some(20.0));
+
+        let t5 = parse_log_telemetry("[12:00:04 INFO]: Steve joined the game");
+        assert_eq!(t5.player_delta, 1);
+
+        let t6 = parse_log_telemetry("[12:00:05 INFO]: Steve left the game");
+        assert_eq!(t6.player_delta, -1);
     }
 }

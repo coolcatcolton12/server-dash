@@ -142,7 +142,7 @@
     nodes: [],
     servers: [],
     transfers: [],
-    metricsHistory: {}, // serverKey -> { labels: [], cpu: [], ram: [] }
+    metricsHistory: {}, // serverKey -> { labels: [], cpu: [], ram: [], tps: [], players: [] }
     activeServerKey: null,
     activeTab: 'console', // console | performance | files | startup | mods | info
 
@@ -172,6 +172,7 @@
 
     // Startup draft (keyed by serverKey while editing)
     startupDrafts: {},
+    updaterState: {}, // serverKey -> { loader, versions, loadingVersions, selectedVersion, customVersion, updating }
 
     // Palette
     paletteOpen: false,
@@ -199,6 +200,17 @@
 
   function getActiveServer() {
     return findServerByKey(state.activeServerKey);
+  }
+
+  function getRamBounds(srv) {
+    const node = state.nodes.find((n) => n.id === srv.node_id);
+    const ramMin = srv.ram_min_mb && srv.ram_min_mb > 0 ? Number(srv.ram_min_mb) : null;
+    const hasJvmMax = Boolean(srv.ram_max_mb && srv.ram_max_mb > 0);
+    const ramMax = hasJvmMax
+      ? Number(srv.ram_max_mb)
+      : (node && node.ram_total_mb ? Number(node.ram_total_mb) : 4096);
+    const effectiveMax = Math.max(ramMax, Number(srv.ram_mb || 0), 256);
+    return { ramMin, ramMax, effectiveMax, hasJvmMax };
   }
 
   function findNodeById(nodeId) {
@@ -337,15 +349,28 @@
     (servers || []).forEach((srv) => {
       const k = serverKey(srv);
       if (!state.metricsHistory[k]) {
-        state.metricsHistory[k] = { labels: [], cpu: [], ram: [] };
+        state.metricsHistory[k] = { labels: [], cpu: [], ram: [], tps: [], players: [] };
       }
       const hist = state.metricsHistory[k];
+      if (!Array.isArray(hist.tps)) hist.tps = [];
+      if (!Array.isArray(hist.players)) hist.players = [];
+
+      const cpuVal = Math.min(100, Math.max(0, Number(srv.cpu_percent || 0)));
+      const ramVal = Math.max(0, Number(srv.ram_mb || 0));
+      const tpsVal = srv.status === 'running' ? Math.min(20, Math.max(0, Number(srv.tps ?? 20))) : 0;
+      const playersVal = srv.status === 'running' ? Math.max(0, Number(srv.players_online || 0)) : 0;
+
       hist.labels.push(label);
-      hist.cpu.push(Number(Number(srv.cpu_percent || 0).toFixed(1)));
-      hist.ram.push(Number(srv.ram_mb || 0));
+      hist.cpu.push(Number(cpuVal.toFixed(1)));
+      hist.ram.push(ramVal);
+      hist.tps.push(Number(tpsVal.toFixed(1)));
+      hist.players.push(playersVal);
+
       if (hist.labels.length > 60) hist.labels.shift();
       if (hist.cpu.length > 60) hist.cpu.shift();
       if (hist.ram.length > 60) hist.ram.shift();
+      if (hist.tps.length > 60) hist.tps.shift();
+      if (hist.players.length > 60) hist.players.shift();
     });
   }
 
@@ -447,12 +472,22 @@
     if (!srv) return;
 
     if (state.activeTab === 'console') {
+      const bounds = getRamBounds(srv);
+      const isRunning = srv.status === 'running';
+      const maxPlayers = Math.max(1, Number(srv.max_players || 20));
       const cpuEl = document.getElementById('metric-cpu');
       const ramEl = document.getElementById('metric-ram');
+      const tpsEl = document.getElementById('metric-tps');
+      const playersEl = document.getElementById('metric-players');
       const pidEl = document.getElementById('metric-pid');
       const upEl = document.getElementById('metric-uptime');
       if (cpuEl) cpuEl.textContent = `${Number(srv.cpu_percent || 0).toFixed(1)}%`;
-      if (ramEl) ramEl.textContent = `${Number(srv.ram_mb || 0)} MB`;
+      if (ramEl) ramEl.textContent = `${Number(srv.ram_mb || 0)} / ${bounds.ramMax} MB`;
+      if (tpsEl) {
+        tpsEl.textContent = isRunning ? `${Number(srv.tps ?? 20).toFixed(1)} TPS` : 'Offline';
+        tpsEl.className = `font-mono text-sm font-semibold ${isRunning ? 'text-emerald-400' : 'text-slate-500'}`;
+      }
+      if (playersEl) playersEl.textContent = `${Number(srv.players_online || 0)} / ${maxPlayers}`;
       if (pidEl) pidEl.textContent = srv.pid ? `PID ${srv.pid}` : 'Stopped';
       if (upEl) upEl.textContent = formatUptime(srv.uptime_secs);
     } else if (state.activeTab === 'performance') {
@@ -766,6 +801,10 @@
     const isRunningOrStarting = st === 'running' || st === 'starting';
     const isOfflineOrStopping = st === 'offline' || st === 'stopping';
     const loaderText = [srv.loader, srv.version].filter(Boolean).join(' ') || 'Custom';
+    const ramBounds = getRamBounds(srv);
+    const isRunning = st === 'running';
+    const tpsText = isRunning ? `${Number(srv.tps ?? 20).toFixed(1)} TPS` : 'Offline';
+    const playersText = `${Number(srv.players_online || 0)}/${Math.max(1, Number(srv.max_players || 20))}`;
 
     header.innerHTML = `
       <div class="flex items-center gap-2 min-w-0">
@@ -776,6 +815,15 @@
           <i data-lucide="cpu" class="w-3 h-3 text-sky-400"></i>
           ${escapeHtml(loaderText)}${srv.port ? ` :${srv.port}` : ''}
         </span>
+        <div class="hidden xl:inline-flex items-center gap-2 px-2.5 py-0.5 rounded-md bg-canvas border border-borderline text-[11px] font-mono">
+          <span class="text-amber-400" title="CPU Usage">${Number(srv.cpu_percent || 0).toFixed(1)}%</span>
+          <span class="text-slate-600">|</span>
+          <span class="text-sky-400" title="Memory Usage">${Number(srv.ram_mb || 0)}/${ramBounds.ramMax} MB</span>
+          <span class="text-slate-600">|</span>
+          <span class="${isRunning ? 'text-emerald-400' : 'text-slate-500'}" title="Server TPS">${tpsText}</span>
+          <span class="text-slate-600">|</span>
+          <span class="text-violet-400 inline-flex items-center gap-1" title="Players Online"><i data-lucide="users" class="w-3 h-3"></i>${playersText}</span>
+        </div>
       </div>
 
       <div class="flex items-center gap-1.5 shrink-0">
@@ -996,18 +1044,29 @@
     const main = document.getElementById('main-content');
     const srv = getActiveServer();
     if (!main || !srv) return;
+    const bounds = getRamBounds(srv);
+    const isRunning = srv.status === 'running';
+    const maxPlayers = Math.max(1, Number(srv.max_players || 20));
 
     main.innerHTML = `
       <div class="h-full flex flex-col p-3 sm:p-4 gap-3 overflow-hidden">
         <!-- Real Telemetry Strip -->
-        <div class="grid grid-cols-2 lg:grid-cols-4 gap-2.5 shrink-0">
+        <div class="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-2.5 shrink-0">
           <div class="bg-panel border border-borderline rounded-lg px-3.5 py-2.5 flex items-center justify-between">
             <span class="text-xs text-slate-400">CPU</span>
             <span id="metric-cpu" class="font-mono text-sm font-semibold text-amber-400">${Number(srv.cpu_percent || 0).toFixed(1)}%</span>
           </div>
           <div class="bg-panel border border-borderline rounded-lg px-3.5 py-2.5 flex items-center justify-between">
             <span class="text-xs text-slate-400">RAM</span>
-            <span id="metric-ram" class="font-mono text-sm font-semibold text-sky-400">${Number(srv.ram_mb || 0)} MB</span>
+            <span id="metric-ram" class="font-mono text-sm font-semibold text-sky-400">${Number(srv.ram_mb || 0)} / ${bounds.ramMax} MB</span>
+          </div>
+          <div class="bg-panel border border-borderline rounded-lg px-3.5 py-2.5 flex items-center justify-between">
+            <span class="text-xs text-slate-400">TPS</span>
+            <span id="metric-tps" class="font-mono text-sm font-semibold ${isRunning ? 'text-emerald-400' : 'text-slate-500'}">${isRunning ? `${Number(srv.tps ?? 20).toFixed(1)} TPS` : 'Offline'}</span>
+          </div>
+          <div class="bg-panel border border-borderline rounded-lg px-3.5 py-2.5 flex items-center justify-between">
+            <span class="text-xs text-slate-400">Players</span>
+            <span id="metric-players" class="font-mono text-sm font-semibold text-violet-400">${Number(srv.players_online || 0)} / ${maxPlayers}</span>
           </div>
           <div class="bg-panel border border-borderline rounded-lg px-3.5 py-2.5 flex items-center justify-between">
             <span class="text-xs text-slate-400">Process</span>
@@ -1351,18 +1410,30 @@
     state.charts = {};
   }
 
+  function formatRamCapLabel(bounds) {
+    if (bounds.hasJvmMax) {
+      return bounds.ramMin
+        ? `Allocated: -Xms ${bounds.ramMin} / -Xmx ${bounds.ramMax} MB`
+        : `Allocated: -Xmx ${bounds.ramMax} MB`;
+    }
+    return `Host Cap: ${bounds.ramMax} MB`;
+  }
+
   function renderPerformanceView() {
     destroyCharts();
     const main = document.getElementById('main-content');
     const srv = getActiveServer();
     if (!main || !srv) return;
+    const bounds = getRamBounds(srv);
+    const isRunning = srv.status === 'running';
+    const maxPlayers = Math.max(1, Number(srv.max_players || 20));
 
     main.innerHTML = `
       <div class="h-full overflow-y-auto p-4 sm:p-6 max-w-6xl mx-auto space-y-4">
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 class="text-base font-semibold text-white">Real-Time Performance Telemetry</h2>
-            <p class="text-xs text-slate-400">Live CPU % and RAM MB sampled every 3 seconds from <span class="font-mono text-slate-200">${escapeHtml(srv.node_name)}</span>.</p>
+            <p class="text-xs text-slate-400">Live CPU %, RAM MB, TPS, and Players sampled every 3 seconds from <span class="font-mono text-slate-200">${escapeHtml(srv.node_name)}</span>.</p>
           </div>
           <div class="flex items-center gap-2">
             <div class="inline-flex rounded-lg bg-panel border border-borderline p-0.5 text-xs font-mono">
@@ -1379,19 +1450,38 @@
 
         <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
           <div class="bg-panel border border-borderline rounded-xl p-4">
-            <div class="flex justify-between mb-2 text-xs">
+            <div class="flex items-center justify-between mb-2 text-xs">
               <span class="font-semibold text-slate-200">CPU Usage (%)</span>
               <span id="chart-val-cpu" class="font-mono text-amber-400">${Number(srv.cpu_percent || 0).toFixed(1)}%</span>
             </div>
-            <div class="h-64"><canvas id="chart-cpu"></canvas></div>
+            <div class="h-60"><canvas id="chart-cpu"></canvas></div>
           </div>
 
           <div class="bg-panel border border-borderline rounded-xl p-4">
-            <div class="flex justify-between mb-2 text-xs">
-              <span class="font-semibold text-slate-200">Memory Usage (MB)</span>
-              <span id="chart-val-ram" class="font-mono text-sky-400">${Number(srv.ram_mb || 0)} MB</span>
+            <div class="flex items-center justify-between gap-2 mb-2 text-xs">
+              <div class="flex items-center gap-2 min-w-0">
+                <span class="font-semibold text-slate-200 shrink-0">Memory Usage (MB)</span>
+                <span id="chart-ram-cap" class="font-mono text-[11px] text-slate-400 truncate">${escapeHtml(formatRamCapLabel(bounds))}</span>
+              </div>
+              <span id="chart-val-ram" class="font-mono text-sky-400 shrink-0">${Number(srv.ram_mb || 0)} / ${bounds.ramMax} MB</span>
             </div>
-            <div class="h-64"><canvas id="chart-ram"></canvas></div>
+            <div class="h-60"><canvas id="chart-ram"></canvas></div>
+          </div>
+
+          <div class="bg-panel border border-borderline rounded-xl p-4">
+            <div class="flex items-center justify-between mb-2 text-xs">
+              <span class="font-semibold text-slate-200">Server TPS</span>
+              <span id="chart-val-tps" class="font-mono ${isRunning ? 'text-emerald-400' : 'text-slate-500'}">${isRunning ? `${Number(srv.tps ?? 20).toFixed(1)} TPS` : 'Offline'}</span>
+            </div>
+            <div class="h-60"><canvas id="chart-tps"></canvas></div>
+          </div>
+
+          <div class="bg-panel border border-borderline rounded-xl p-4">
+            <div class="flex items-center justify-between mb-2 text-xs">
+              <span class="font-semibold text-slate-200">Players Online</span>
+              <span id="chart-val-players" class="font-mono text-violet-400">${Number(srv.players_online || 0)} / ${maxPlayers}</span>
+            </div>
+            <div class="h-60"><canvas id="chart-players"></canvas></div>
           </div>
         </div>
       </div>
@@ -1402,9 +1492,11 @@
 
   function initPerformanceCharts(srv) {
     const sKey = serverKey(srv);
-    const hist = state.metricsHistory[sKey] || { labels: [], cpu: [], ram: [] };
+    const hist = state.metricsHistory[sKey] || { labels: [], cpu: [], ram: [], tps: [], players: [] };
     const n = state.perfTimeframe === '1m' ? 20 : state.perfTimeframe === '5m' ? 40 : 60;
-    const labels = hist.labels.slice(-n);
+    const labels = (hist.labels || []).slice(-n);
+    const bounds = getRamBounds(srv);
+    const maxPlayers = Math.max(1, Number(srv.max_players || 20));
 
     const base = {
       responsive: true,
@@ -1421,7 +1513,9 @@
 
     const cpuCanvas = document.getElementById('chart-cpu');
     const ramCanvas = document.getElementById('chart-ram');
-    if (!cpuCanvas || !ramCanvas) return;
+    const tpsCanvas = document.getElementById('chart-tps');
+    const playersCanvas = document.getElementById('chart-players');
+    if (!cpuCanvas || !ramCanvas || !tpsCanvas || !playersCanvas) return;
 
     state.charts.cpu = new Chart(cpuCanvas, {
       type: 'line',
@@ -1429,7 +1523,7 @@
         labels,
         datasets: [{
           label: 'CPU %',
-          data: hist.cpu.slice(-n),
+          data: (hist.cpu || []).slice(-n),
           borderColor: '#f59e0b',
           backgroundColor: 'rgba(245,158,11,0.12)',
           fill: true,
@@ -1437,52 +1531,257 @@
           pointRadius: 0,
         }],
       },
-      options: { ...base, scales: { ...base.scales, y: { ...base.scales.y, min: 0, suggestedMax: 100 } } },
+      options: {
+        ...base,
+        scales: {
+          ...base.scales,
+          y: {
+            ...base.scales.y,
+            min: 0,
+            max: 100,
+            ticks: {
+              ...base.scales.y.ticks,
+              stepSize: 20,
+              callback: (v) => `${v}%`,
+            },
+          },
+        },
+      },
     });
+
+    const ramDatasets = [
+      {
+        label: 'RAM (MB)',
+        data: (hist.ram || []).slice(-n),
+        borderColor: '#38bdf8',
+        backgroundColor: 'rgba(56,189,248,0.14)',
+        fill: true,
+        tension: 0.25,
+        pointRadius: 0,
+      },
+      {
+        label: bounds.hasJvmMax ? 'Max (-Xmx)' : 'Host Cap',
+        data: labels.map(() => bounds.ramMax),
+        borderColor: '#f43f5e',
+        borderDash: [6, 4],
+        borderWidth: 1.5,
+        pointRadius: 0,
+        fill: false,
+      },
+    ];
+    if (bounds.ramMin) {
+      ramDatasets.push({
+        label: 'Min (-Xms)',
+        data: labels.map(() => bounds.ramMin),
+        borderColor: '#22c55e',
+        borderDash: [4, 4],
+        borderWidth: 1.5,
+        pointRadius: 0,
+        fill: false,
+      });
+    }
 
     state.charts.ram = new Chart(ramCanvas, {
       type: 'line',
       data: {
         labels,
+        datasets: ramDatasets,
+      },
+      options: {
+        ...base,
+        scales: {
+          ...base.scales,
+          y: {
+            ...base.scales.y,
+            min: 0,
+            max: bounds.effectiveMax,
+          },
+        },
+      },
+    });
+
+    state.charts.tps = new Chart(tpsCanvas, {
+      type: 'line',
+      data: {
+        labels,
         datasets: [{
-          label: 'RAM (MB)',
-          data: hist.ram.slice(-n),
-          borderColor: '#38bdf8',
-          backgroundColor: 'rgba(56,189,248,0.14)',
+          label: 'TPS',
+          data: (hist.tps || []).slice(-n),
+          borderColor: '#22c55e',
+          backgroundColor: 'rgba(34,197,94,0.14)',
           fill: true,
           tension: 0.25,
           pointRadius: 0,
         }],
       },
-      options: { ...base, scales: { ...base.scales, y: { ...base.scales.y, min: 0, beginAtZero: true } } },
+      options: {
+        ...base,
+        scales: {
+          ...base.scales,
+          y: {
+            ...base.scales.y,
+            min: 0,
+            max: 20,
+            ticks: {
+              ...base.scales.y.ticks,
+              stepSize: 5,
+            },
+          },
+        },
+      },
+    });
+
+    state.charts.players = new Chart(playersCanvas, {
+      type: 'line',
+      data: {
+        labels,
+        datasets: [{
+          label: 'Players',
+          data: (hist.players || []).slice(-n),
+          borderColor: '#a78bfa',
+          backgroundColor: 'rgba(167,139,250,0.14)',
+          fill: true,
+          tension: 0.25,
+          pointRadius: 0,
+        }],
+      },
+      options: {
+        ...base,
+        scales: {
+          ...base.scales,
+          y: {
+            ...base.scales.y,
+            min: 0,
+            max: maxPlayers,
+            ticks: {
+              ...base.scales.y.ticks,
+              precision: 0,
+            },
+          },
+        },
+      },
     });
   }
 
   function updatePerformanceChartsLive(srv) {
-    if (state.perfPaused || !state.charts.cpu || !state.charts.ram) return;
+    if (state.perfPaused || !state.charts.cpu || !state.charts.ram || !state.charts.tps || !state.charts.players) return;
     const hist = state.metricsHistory[serverKey(srv)];
     if (!hist) return;
 
     const n = state.perfTimeframe === '1m' ? 20 : state.perfTimeframe === '5m' ? 40 : 60;
-    const labels = hist.labels.slice(-n);
+    const labels = (hist.labels || []).slice(-n);
+    const bounds = getRamBounds(srv);
+    const isRunning = srv.status === 'running';
+    const maxPlayers = Math.max(1, Number(srv.max_players || 20));
 
     state.charts.cpu.data.labels = labels;
-    state.charts.cpu.data.datasets[0].data = hist.cpu.slice(-n);
+    state.charts.cpu.data.datasets[0].data = (hist.cpu || []).slice(-n);
     state.charts.cpu.update('none');
 
     state.charts.ram.data.labels = labels;
-    state.charts.ram.data.datasets[0].data = hist.ram.slice(-n);
+    state.charts.ram.data.datasets[0].data = (hist.ram || []).slice(-n);
+    state.charts.ram.data.datasets[1].label = bounds.hasJvmMax ? 'Max (-Xmx)' : 'Host Cap';
+    state.charts.ram.data.datasets[1].data = labels.map(() => bounds.ramMax);
+    if (bounds.ramMin) {
+      if (state.charts.ram.data.datasets.length < 3) {
+        state.charts.ram.data.datasets.push({
+          label: 'Min (-Xms)',
+          data: labels.map(() => bounds.ramMin),
+          borderColor: '#22c55e',
+          borderDash: [4, 4],
+          borderWidth: 1.5,
+          pointRadius: 0,
+          fill: false,
+        });
+      } else {
+        state.charts.ram.data.datasets[2].data = labels.map(() => bounds.ramMin);
+      }
+    } else if (state.charts.ram.data.datasets.length > 2) {
+      state.charts.ram.data.datasets.splice(2, 1);
+    }
+    state.charts.ram.options.scales.y.max = bounds.effectiveMax;
     state.charts.ram.update('none');
+
+    state.charts.tps.data.labels = labels;
+    state.charts.tps.data.datasets[0].data = (hist.tps || []).slice(-n);
+    state.charts.tps.update('none');
+
+    state.charts.players.data.labels = labels;
+    state.charts.players.data.datasets[0].data = (hist.players || []).slice(-n);
+    state.charts.players.options.scales.y.max = maxPlayers;
+    state.charts.players.update('none');
 
     const cEl = document.getElementById('chart-val-cpu');
     const rEl = document.getElementById('chart-val-ram');
+    const rCapEl = document.getElementById('chart-ram-cap');
+    const tEl = document.getElementById('chart-val-tps');
+    const pEl = document.getElementById('chart-val-players');
     if (cEl) cEl.textContent = `${Number(srv.cpu_percent || 0).toFixed(1)}%`;
-    if (rEl) rEl.textContent = `${Number(srv.ram_mb || 0)} MB`;
+    if (rEl) rEl.textContent = `${Number(srv.ram_mb || 0)} / ${bounds.ramMax} MB`;
+    if (rCapEl) rCapEl.textContent = formatRamCapLabel(bounds);
+    if (tEl) {
+      tEl.textContent = isRunning ? `${Number(srv.tps ?? 20).toFixed(1)} TPS` : 'Offline';
+      tEl.className = `font-mono ${isRunning ? 'text-emerald-400' : 'text-slate-500'}`;
+    }
+    if (pEl) pEl.textContent = `${Number(srv.players_online || 0)} / ${maxPlayers}`;
   }
 
   /* =========================================================================
      11. VIEW: STARTUP & CONFIG TAB (REAL BACKEND CONFIG + DELETE + TRANSFER)
      ========================================================================= */
+  const UPDATABLE_LOADERS = ['vanilla', 'paper', 'fabric', 'forge', 'neoforge', 'horizon'];
+
+  function getUpdaterState(srv) {
+    const k = serverKey(srv);
+    const srvLoader = String(srv.loader || '').toLowerCase();
+    const defaultLoader = UPDATABLE_LOADERS.includes(srvLoader) ? srvLoader : 'paper';
+    if (!state.updaterState[k]) {
+      state.updaterState[k] = {
+        loader: defaultLoader,
+        versions: null,
+        loadingVersions: false,
+        selectedVersion: srv.version || '',
+        customVersion: '',
+        updating: false,
+      };
+    }
+    return state.updaterState[k];
+  }
+
+  async function fetchUpdaterVersions(sKey, loader) {
+    const u = state.updaterState[sKey];
+    if (!u || u.loadingVersions) return;
+    u.loadingVersions = true;
+    if (state.activeServerKey === sKey && state.activeTab === 'startup') {
+      renderStartupView();
+    }
+
+    try {
+      const resp = await window.BackendAPI.getLoaderVersions(loader);
+      const rawList = Array.isArray(resp) ? resp : (resp.versions || []);
+      const versions = rawList
+        .map((v) => (typeof v === 'string' ? v : (v.version || v.id || String(v))))
+        .filter(Boolean);
+      if (state.updaterState[sKey] && state.updaterState[sKey].loader === loader) {
+        state.updaterState[sKey].versions = versions;
+        if (!state.updaterState[sKey].selectedVersion && versions.length) {
+          state.updaterState[sKey].selectedVersion = versions[0];
+        }
+      }
+    } catch (_) {
+      if (state.updaterState[sKey] && state.updaterState[sKey].loader === loader) {
+        state.updaterState[sKey].versions = [];
+      }
+    } finally {
+      if (state.updaterState[sKey]) {
+        state.updaterState[sKey].loadingVersions = false;
+      }
+      if (state.activeServerKey === sKey && state.activeTab === 'startup') {
+        renderStartupView();
+      }
+    }
+  }
+
   function getStartupDraft(srv) {
     const k = serverKey(srv);
     if (!state.startupDrafts[k]) {
@@ -1495,7 +1794,20 @@
         loader: srv.loader || '',
         version: srv.version || '',
         port: srv.port ?? '',
+        dirty: {},
       };
+    } else {
+      const d = state.startupDrafts[k];
+      if (!d.dirty) d.dirty = {};
+      if (!d.dirty.loader && !d.loader && srv.loader) {
+        d.loader = srv.loader;
+      }
+      if (!d.dirty.version && !d.version && srv.version) {
+        d.version = srv.version;
+      }
+      if (!d.dirty.port && (d.port === '' || d.port === null || d.port === undefined) && srv.port !== null && srv.port !== undefined) {
+        d.port = srv.port;
+      }
     }
     return state.startupDrafts[k];
   }
@@ -1506,10 +1818,20 @@
     if (!main || !srv) return;
     const k = serverKey(srv);
     const d = getStartupDraft(srv);
+    const u = getUpdaterState(srv);
+
+    if (u.versions === null && !u.loadingVersions) {
+      fetchUpdaterVersions(k, u.loader);
+    }
+
     const parsedArgs = d.argsMultiline
       ? d.argsText.split('\n').map((x) => x.trim()).filter(Boolean)
       : d.argsText.trim().split(/\s+/).filter(Boolean);
     const previewCmd = [d.executable, ...parsedArgs].filter(Boolean).join(' ');
+
+    const isOffline = String(srv.status || '').toLowerCase() === 'offline';
+    const versionsList = Array.isArray(u.versions) ? u.versions.slice(0, 60) : [];
+    const targetVersion = (u.customVersion || '').trim() || u.selectedVersion || (versionsList[0] || '');
 
     main.innerHTML = `
       <div class="h-full overflow-y-auto p-4 sm:p-6 max-w-4xl mx-auto space-y-5">
@@ -1547,14 +1869,17 @@
             <div>
               <label class="block text-slate-300 font-medium mb-1">Loader</label>
               <input id="st-loader" type="text" value="${escapeHtml(d.loader)}" oninput="updateStartupDraft('loader', this.value)" placeholder="fabric / paper / horizon" class="w-full bg-canvas border border-borderline rounded-lg px-3 py-2 font-mono text-white focus:outline-none focus:border-emerald-500" />
+              <p class="text-[10px] mt-1 font-mono ${srv.loader ? 'text-emerald-400/80' : 'text-slate-500'}">${srv.loader ? 'auto-detected' : 'auto-detected if blank'}</p>
             </div>
             <div>
               <label class="block text-slate-300 font-medium mb-1">Version</label>
               <input id="st-version" type="text" value="${escapeHtml(d.version)}" oninput="updateStartupDraft('version', this.value)" placeholder="1.21.4" class="w-full bg-canvas border border-borderline rounded-lg px-3 py-2 font-mono text-white focus:outline-none focus:border-emerald-500" />
+              <p class="text-[10px] mt-1 font-mono ${srv.version ? 'text-emerald-400/80' : 'text-slate-500'}">${srv.version ? 'auto-detected' : 'auto-detected if blank'}</p>
             </div>
             <div>
               <label class="block text-slate-300 font-medium mb-1">Port</label>
               <input id="st-port" type="number" value="${escapeHtml(d.port)}" oninput="updateStartupDraft('port', this.value)" placeholder="25565" class="w-full bg-canvas border border-borderline rounded-lg px-3 py-2 font-mono text-white focus:outline-none focus:border-emerald-500" />
+              <p class="text-[10px] mt-1 font-mono ${srv.port ? 'text-emerald-400/80' : 'text-slate-500'}">${srv.port ? 'auto-detected' : 'auto-detected if blank'}</p>
             </div>
           </div>
 
@@ -1575,6 +1900,70 @@
             </div>
             <input type="checkbox" ${d.auto_restart ? 'checked' : ''} onchange="updateStartupDraft('auto_restart', this.checked)" class="w-4 h-4 accent-emerald-500" />
           </label>
+        </div>
+
+        <!-- Update Server Software -->
+        <div class="bg-panel border border-borderline rounded-xl p-5 space-y-4 text-xs">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 class="text-sm font-semibold text-white flex items-center gap-2">
+                <i data-lucide="arrow-up-circle" class="w-4 h-4 text-emerald-400"></i>
+                Update Server Software
+              </h3>
+              <p class="text-[11px] text-slate-400 mt-0.5">Download and swap the server binary/JAR in-place while preserving worlds, configs, and mods.</p>
+            </div>
+            <span class="px-2 py-0.5 rounded bg-elevated border border-borderline font-mono text-[11px] text-slate-300">
+              Current: ${escapeHtml([srv.loader || 'unknown', srv.version || '--'].join(' '))}
+            </span>
+          </div>
+
+          ${!isOffline ? `
+            <div class="bg-amber-500/10 border border-amber-500/30 rounded-lg px-3 py-2 text-xs text-amber-300 flex items-center gap-2">
+              <i data-lucide="alert-triangle" class="w-4 h-4 shrink-0"></i>
+              <span>Stop the server before updating.</span>
+            </div>
+          ` : ''}
+
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+            <div>
+              <label class="block text-slate-300 font-medium mb-1">Loader</label>
+              <select id="upd-loader" onchange="handleUpdaterLoaderChange(this.value)" ${u.updating ? 'disabled' : ''} class="w-full bg-canvas border border-borderline rounded-lg px-3 py-2 font-mono text-white focus:outline-none focus:border-emerald-500">
+                ${UPDATABLE_LOADERS.map((l) => `
+                  <option value="${l}" ${u.loader === l ? 'selected' : ''}>${l}</option>
+                `).join('')}
+              </select>
+            </div>
+            <div>
+              <label class="block text-slate-300 font-medium mb-1">Version (Live List)</label>
+              <select id="upd-version-select" onchange="handleUpdaterVersionSelect(this.value)" ${u.loadingVersions || u.updating ? 'disabled' : ''} class="w-full bg-canvas border border-borderline rounded-lg px-3 py-2 font-mono text-white focus:outline-none focus:border-emerald-500">
+                ${u.loadingVersions
+                  ? '<option value="">Loading versions...</option>'
+                  : versionsList.length
+                    ? versionsList.map((v) => `<option value="${escapeHtml(v)}" ${u.selectedVersion === v ? 'selected' : ''}>${escapeHtml(v)}</option>`).join('')
+                    : '<option value="latest">latest</option>'
+                }
+              </select>
+            </div>
+            <div>
+              <label class="block text-slate-300 font-medium mb-1">Or Custom Version</label>
+              <input id="upd-version-custom" type="text" value="${escapeHtml(u.customVersion)}" oninput="handleUpdaterCustomVersionInput(this.value)" placeholder="e.g. 26.4.1" ${u.updating ? 'disabled' : ''} class="w-full bg-canvas border border-borderline rounded-lg px-3 py-2 font-mono text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500" />
+            </div>
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <span class="text-[11px] font-mono text-slate-400">
+              Target: <span class="text-emerald-400">${escapeHtml(u.loader)} ${escapeHtml(targetVersion || '--')}</span>
+            </span>
+            <button
+              type="button"
+              onclick="submitUpdateServer()"
+              ${!isOffline || u.updating || !targetVersion ? 'disabled' : ''}
+              class="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:bg-elevated disabled:text-slate-500 disabled:border disabled:border-borderline disabled:cursor-not-allowed text-white text-xs font-medium inline-flex items-center gap-1.5 transition-colors"
+            >
+              <i data-lucide="${u.updating ? 'loader-2' : 'download'}" class="w-3.5 h-3.5 ${u.updating ? 'animate-spin' : ''}"></i>
+              <span>${u.updating ? 'Updating...' : 'Update Server'}</span>
+            </button>
+          </div>
         </div>
 
         <!-- Migration & Danger Zone -->
@@ -1604,11 +1993,86 @@
     lucide.createIcons({ nodes: [main] });
   }
 
+  function handleUpdaterLoaderChange(loader) {
+    const srv = getActiveServer();
+    if (!srv) return;
+    const k = serverKey(srv);
+    const u = getUpdaterState(srv);
+    u.loader = loader;
+    u.versions = null;
+    u.selectedVersion = '';
+    u.loadingVersions = false;
+    fetchUpdaterVersions(k, loader);
+  }
+
+  function handleUpdaterVersionSelect(val) {
+    const srv = getActiveServer();
+    if (!srv) return;
+    const u = getUpdaterState(srv);
+    u.selectedVersion = val;
+    u.customVersion = '';
+    const customEl = document.getElementById('upd-version-custom');
+    if (customEl) customEl.value = '';
+    renderStartupView();
+  }
+
+  function handleUpdaterCustomVersionInput(val) {
+    const srv = getActiveServer();
+    if (!srv) return;
+    const u = getUpdaterState(srv);
+    u.customVersion = val;
+  }
+
+  async function submitUpdateServer() {
+    const srv = getActiveServer();
+    if (!srv) return;
+    if (String(srv.status || '').toLowerCase() !== 'offline') {
+      showToast('Stop the server before updating.', 'warn');
+      return;
+    }
+
+    const k = serverKey(srv);
+    const u = getUpdaterState(srv);
+    const loader = document.getElementById('upd-loader')?.value || u.loader;
+    const customVal = (document.getElementById('upd-version-custom')?.value ?? u.customVersion ?? '').trim();
+    const selectVal = document.getElementById('upd-version-select')?.value || u.selectedVersion || '';
+    const version = customVal || selectVal;
+
+    if (!version) {
+      showToast('Please select or enter a target version', 'warn');
+      return;
+    }
+
+    u.updating = true;
+    renderStartupView();
+
+    try {
+      const resp = await window.BackendAPI.updateServer(srv.node_id, srv.server_id, { loader, version });
+      const prevVer = resp?.previous_version || srv.version || 'unknown';
+      const nextVer = resp?.new_version || version;
+      showToast(`Server updated: ${prevVer} → ${nextVer}`, 'success');
+      delete state.startupDrafts[k];
+      delete state.updaterState[k];
+      await refreshFleet();
+    } catch (err) {
+      showToast(err.message || 'Failed to update server', 'error');
+    } finally {
+      if (state.updaterState[k]) {
+        state.updaterState[k].updating = false;
+      }
+      if (state.activeServerKey === k && state.activeTab === 'startup') {
+        renderStartupView();
+      }
+    }
+  }
+
   function updateStartupDraft(field, value) {
     const srv = getActiveServer();
     if (!srv) return;
     const d = getStartupDraft(srv);
     d[field] = value;
+    if (!d.dirty) d.dirty = {};
+    d.dirty[field] = true;
 
     const parsedArgs = d.argsMultiline
       ? d.argsText.split('\n').map((x) => x.trim()).filter(Boolean)
@@ -2296,9 +2760,17 @@
   window.submitCreateServer = submitCreateServer;
   window.submitImportServerZip = submitImportServerZip;
 
+  window.getRamBounds = getRamBounds;
+  window.renderPerformanceView = renderPerformanceView;
+  window.renderStartupView = renderStartupView;
+
   window.updateStartupDraft = updateStartupDraft;
   window.toggleStartupArgsMode = toggleStartupArgsMode;
   window.saveServerStartupConfig = saveServerStartupConfig;
+  window.handleUpdaterLoaderChange = handleUpdaterLoaderChange;
+  window.handleUpdaterVersionSelect = handleUpdaterVersionSelect;
+  window.handleUpdaterCustomVersionInput = handleUpdaterCustomVersionInput;
+  window.submitUpdateServer = submitUpdateServer;
   window.confirmDeleteServerModal = confirmDeleteServerModal;
   window.executeDeleteServer = executeDeleteServer;
 

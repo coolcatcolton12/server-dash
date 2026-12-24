@@ -118,6 +118,16 @@ pub struct AgentServerInfo {
     pub version: Option<String>,
     #[serde(default)]
     pub port: Option<u16>,
+    #[serde(default)]
+    pub ram_min_mb: Option<u64>,
+    #[serde(default)]
+    pub ram_max_mb: Option<u64>,
+    #[serde(default)]
+    pub tps: Option<f32>,
+    #[serde(default)]
+    pub players_online: u32,
+    #[serde(default)]
+    pub max_players: u32,
 }
 
 /// Aggregated per-server status returned by the controller on `GET /api/servers`.
@@ -147,6 +157,16 @@ pub struct AggregatedServerInfo {
     pub version: Option<String>,
     #[serde(default)]
     pub port: Option<u16>,
+    #[serde(default)]
+    pub ram_min_mb: Option<u64>,
+    #[serde(default)]
+    pub ram_max_mb: Option<u64>,
+    #[serde(default)]
+    pub tps: Option<f32>,
+    #[serde(default)]
+    pub players_online: u32,
+    #[serde(default)]
+    pub max_players: u32,
 }
 
 /// Request body for provisioning a new server on a node.
@@ -414,6 +434,102 @@ pub struct ModrinthInstallResponse {
     pub filename: String,
     pub dest_dir: String,
     pub version_number: String,
+}
+
+/// Request body to update an existing server's loader/game version in-place.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateServerRequest {
+    #[serde(default)]
+    pub loader: Option<ServerLoader>,
+    pub version: String,
+    #[serde(default)]
+    pub horizon_repo: Option<String>,
+}
+
+/// Response body returned after updating a server's software in-place.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateServerResponse {
+    pub ok: bool,
+    pub server: AgentServerInfo,
+    pub previous_version: Option<String>,
+    pub new_version: String,
+    pub message: String,
+}
+
+/// SHA-1 hash metadata for a single mod/plugin archive on disk.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileHashEntry {
+    pub filename: String,
+    pub sha1: String,
+    pub size_bytes: u64,
+    pub disabled: bool,
+}
+
+/// Request body to check installed mods/plugins against Modrinth for updates.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ModUpdateCheckRequest {
+    #[serde(default)]
+    pub folder: Option<String>,
+    #[serde(default)]
+    pub loader: Option<String>,
+    #[serde(default)]
+    pub game_version: Option<String>,
+}
+
+/// Classification of an installed mod/plugin after checking Modrinth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModUpdateStatus {
+    UpdateAvailable,
+    UpToDate,
+    NotOnModrinth,
+    Incompatible,
+}
+
+/// Update check result for a single installed mod/plugin file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModUpdateItem {
+    pub filename: String,
+    pub disabled: bool,
+    pub sha1: String,
+    pub project_id: Option<String>,
+    pub project_title: Option<String>,
+    pub current_version: Option<String>,
+    pub latest_version: Option<String>,
+    pub latest_filename: Option<String>,
+    pub download_url: Option<String>,
+    pub status: ModUpdateStatus,
+}
+
+/// Response body returned by `POST /api/servers/{node_id}/{server_id}/mods/check-updates`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModUpdateCheckResponse {
+    pub folder: String,
+    pub loader: String,
+    pub game_version: String,
+    pub items: Vec<ModUpdateItem>,
+}
+
+/// Single mod/plugin update operation to apply.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModUpdateApplyEntry {
+    pub old_filename: String,
+    pub new_filename: String,
+    pub download_url: String,
+}
+
+/// Request body for `POST /api/servers/{node_id}/{server_id}/mods/apply-updates`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModUpdateApplyRequest {
+    pub folder: String,
+    pub updates: Vec<ModUpdateApplyEntry>,
+}
+
+/// Response body returned after applying mod/plugin updates.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModUpdateApplyResponse {
+    pub updated: Vec<String>,
+    pub failed: Vec<String>,
 }
 
 /// Response body for `GET /api/auth/status`.

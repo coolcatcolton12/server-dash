@@ -1,5 +1,6 @@
 //! Modrinth mod/plugin search, direct installation, and game loader version lookups.
 
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use axum::{
@@ -8,9 +9,11 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use shared::{
-    ApiError, DownloadUrlRequest, ModrinthInstallRequest, ModrinthInstallResponse, ModrinthProject,
+    AgentServerInfo, ApiError, DownloadUrlRequest, FileHashEntry, ModUpdateApplyRequest,
+    ModUpdateApplyResponse, ModUpdateCheckRequest, ModUpdateCheckResponse, ModUpdateItem,
+    ModUpdateStatus, ModrinthInstallRequest, ModrinthInstallResponse, ModrinthProject,
 };
 
 use crate::state::AppState;
@@ -62,9 +65,19 @@ struct ModrinthSearchHit {
 
 #[derive(Debug, Deserialize)]
 struct ModrinthVersion {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    project_id: String,
     version_number: String,
     #[serde(default)]
     files: Vec<ModrinthFile>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModrinthFileHashes {
+    #[serde(default)]
+    sha1: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -73,6 +86,30 @@ struct ModrinthFile {
     filename: String,
     #[serde(default)]
     primary: bool,
+    #[serde(default)]
+    hashes: Option<ModrinthFileHashes>,
+}
+
+#[derive(Debug, Serialize)]
+struct ModrinthHashLookupRequest {
+    hashes: Vec<String>,
+    algorithm: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct ModrinthUpdateBatchRequest {
+    hashes: Vec<String>,
+    algorithm: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    loaders: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    game_versions: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModrinthBatchProject {
+    id: String,
+    title: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -569,4 +606,498 @@ pub async fn loader_versions(
         "custom" => Json(vec!["latest".to_string()]).into_response(),
         other => api_err(StatusCode::BAD_REQUEST, format!("Unknown loader '{other}'")),
     }
+}
+
+async fn resolve_server_defaults(
+    state: &AppState,
+    base_url: &str,
+    token: &str,
+    server_id: &str,
+) -> (Option<String>, Option<String>) {
+    let url = format!("{base_url}/agent/servers");
+    let Ok(resp) = state
+        .http
+        .get(&url)
+        .bearer_auth(token)
+        .timeout(EXTERNAL_TIMEOUT)
+        .send()
+        .await
+    else {
+        return (None, None);
+    };
+    if !resp.status().is_success() {
+        return (None, None);
+    }
+    let Ok(servers) = resp.json::<Vec<AgentServerInfo>>().await else {
+        return (None, None);
+    };
+    match servers.into_iter().find(|s| s.server_id == server_id) {
+        Some(srv) => (srv.loader, srv.version),
+        None => (None, None),
+    }
+}
+
+async fn fetch_modrinth_project_titles(
+    client: &reqwest::Client,
+    project_ids: &[String],
+) -> HashMap<String, String> {
+    let mut titles = HashMap::new();
+    for chunk in project_ids.chunks(100) {
+        let Ok(ids_json) = serde_json::to_string(chunk) else {
+            continue;
+        };
+        let url = format!(
+            "https://api.modrinth.com/v2/projects?ids={}",
+            urlencoding::encode(&ids_json)
+        );
+        let Ok(resp) = client
+            .get(&url)
+            .header(header::USER_AGENT, USER_AGENT)
+            .timeout(EXTERNAL_TIMEOUT)
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        if let Ok(projects) = resp.json::<Vec<ModrinthBatchProject>>().await {
+            for p in projects {
+                titles.insert(p.id, p.title);
+            }
+        }
+    }
+    titles
+}
+
+/// `POST /api/servers/{node_id}/{server_id}/mods/check-updates`
+pub async fn check_mod_updates(
+    State(state): State<AppState>,
+    Path((node_id, server_id)): Path<(String, String)>,
+    Json(req): Json<ModUpdateCheckRequest>,
+) -> Response {
+    let Some(node) = state.resolve_node(&node_id).await else {
+        return api_err(StatusCode::NOT_FOUND, format!("Unknown node '{node_id}'"));
+    };
+
+    let base_url = node.url.trim_end_matches('/');
+
+    let req_folder = req
+        .folder
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let req_loader = req
+        .loader
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let req_version = req
+        .game_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let (srv_loader, srv_version) =
+        if req_folder.is_none() || req_loader.is_none() || req_version.is_none() {
+            resolve_server_defaults(&state, base_url, &node.token, &server_id).await
+        } else {
+            (None, None)
+        };
+
+    let loader = req_loader
+        .or(srv_loader)
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let game_version = req_version
+        .or(srv_version)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let folder = req_folder.unwrap_or_else(|| {
+        if matches!(loader.as_str(), "paper" | "purpur") {
+            "plugins".to_string()
+        } else {
+            "mods".to_string()
+        }
+    });
+
+    let hashes_url = format!(
+        "{}/agent/servers/{}/files/hashes?path={}",
+        base_url,
+        urlencoding::encode(&server_id),
+        urlencoding::encode(&folder)
+    );
+
+    let hashes_resp = match state
+        .http
+        .get(&hashes_url)
+        .bearer_auth(&node.token)
+        .timeout(EXTERNAL_TIMEOUT)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            return api_err(
+                StatusCode::BAD_GATEWAY,
+                format!("Agent unreachable while hashing mods: {err}"),
+            );
+        }
+    };
+
+    if !hashes_resp.status().is_success() {
+        let status = StatusCode::from_u16(hashes_resp.status().as_u16())
+            .unwrap_or(StatusCode::BAD_GATEWAY);
+        let body = hashes_resp.text().await.unwrap_or_default();
+        return api_err(
+            status,
+            if body.is_empty() {
+                format!("Agent file hash request failed with HTTP {status}")
+            } else {
+                body
+            },
+        );
+    }
+
+    let entries: Vec<FileHashEntry> = match hashes_resp.json().await {
+        Ok(list) => list,
+        Err(err) => {
+            return api_err(
+                StatusCode::BAD_GATEWAY,
+                format!("Invalid file hash response from agent: {err}"),
+            );
+        }
+    };
+
+    if entries.is_empty() {
+        return Json(ModUpdateCheckResponse {
+            folder,
+            loader,
+            game_version,
+            items: Vec::new(),
+        })
+        .into_response();
+    }
+
+    let mut seen_hashes = HashSet::new();
+    let unique_hashes: Vec<String> = entries
+        .iter()
+        .filter(|e| seen_hashes.insert(e.sha1.clone()))
+        .map(|e| e.sha1.clone())
+        .collect();
+
+    let lookup_resp = match state
+        .http
+        .post("https://api.modrinth.com/v2/version_files")
+        .header(header::USER_AGENT, USER_AGENT)
+        .timeout(EXTERNAL_TIMEOUT)
+        .json(&ModrinthHashLookupRequest {
+            hashes: unique_hashes,
+            algorithm: "sha1",
+        })
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            return api_err(
+                StatusCode::BAD_GATEWAY,
+                format!("Failed to query Modrinth version_files API: {err}"),
+            );
+        }
+    };
+
+    if !lookup_resp.status().is_success() {
+        let status = lookup_resp.status();
+        let body = lookup_resp.text().await.unwrap_or_default();
+        return api_err(
+            StatusCode::BAD_GATEWAY,
+            format!("Modrinth version_files returned HTTP {status}: {body}"),
+        );
+    }
+
+    let found_versions: HashMap<String, ModrinthVersion> = match lookup_resp.json().await {
+        Ok(map) => map,
+        Err(err) => {
+            return api_err(
+                StatusCode::BAD_GATEWAY,
+                format!("Invalid Modrinth version_files response: {err}"),
+            );
+        }
+    };
+
+    let (updates_map, project_titles) = if found_versions.is_empty() {
+        (HashMap::new(), HashMap::new())
+    } else {
+        let found_hashes: Vec<String> = found_versions.keys().cloned().collect();
+        let update_req = ModrinthUpdateBatchRequest {
+            hashes: found_hashes,
+            algorithm: "sha1",
+            loaders: (!loader.is_empty()).then(|| vec![loader.clone()]),
+            game_versions: (!game_version.is_empty()).then(|| vec![game_version.clone()]),
+        };
+
+        let update_resp = match state
+            .http
+            .post("https://api.modrinth.com/v2/version_files/update")
+            .header(header::USER_AGENT, USER_AGENT)
+            .timeout(EXTERNAL_TIMEOUT)
+            .json(&update_req)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                return api_err(
+                    StatusCode::BAD_GATEWAY,
+                    format!("Failed to query Modrinth version_files/update API: {err}"),
+                );
+            }
+        };
+
+        if !update_resp.status().is_success() {
+            let status = update_resp.status();
+            let body = update_resp.text().await.unwrap_or_default();
+            return api_err(
+                StatusCode::BAD_GATEWAY,
+                format!("Modrinth version_files/update returned HTTP {status}: {body}"),
+            );
+        }
+
+        let updates_map: HashMap<String, ModrinthVersion> = match update_resp.json().await {
+            Ok(map) => map,
+            Err(err) => {
+                return api_err(
+                    StatusCode::BAD_GATEWAY,
+                    format!("Invalid Modrinth version_files/update response: {err}"),
+                );
+            }
+        };
+
+        let mut seen_projects = HashSet::new();
+        let project_ids: Vec<String> = found_versions
+            .values()
+            .filter(|v| !v.project_id.is_empty() && seen_projects.insert(v.project_id.clone()))
+            .map(|v| v.project_id.clone())
+            .collect();
+
+        let titles = if project_ids.is_empty() {
+            HashMap::new()
+        } else {
+            fetch_modrinth_project_titles(&state.http, &project_ids).await
+        };
+
+        (updates_map, titles)
+    };
+
+    let items = entries
+        .into_iter()
+        .map(|entry| {
+            let Some(current) = found_versions.get(&entry.sha1) else {
+                return ModUpdateItem {
+                    filename: entry.filename,
+                    disabled: entry.disabled,
+                    sha1: entry.sha1,
+                    project_id: None,
+                    project_title: None,
+                    current_version: None,
+                    latest_version: None,
+                    latest_filename: None,
+                    download_url: None,
+                    status: ModUpdateStatus::NotOnModrinth,
+                };
+            };
+
+            let project_id = (!current.project_id.is_empty()).then(|| current.project_id.clone());
+            let project_title = project_titles.get(&current.project_id).cloned();
+
+            let Some(latest) = updates_map.get(&entry.sha1) else {
+                return ModUpdateItem {
+                    filename: entry.filename,
+                    disabled: entry.disabled,
+                    sha1: entry.sha1,
+                    project_id,
+                    project_title,
+                    current_version: Some(current.version_number.clone()),
+                    latest_version: None,
+                    latest_filename: None,
+                    download_url: None,
+                    status: ModUpdateStatus::Incompatible,
+                };
+            };
+
+            let selected_file = select_jar_file(&latest.files);
+            let latest_primary_sha1 = selected_file
+                .and_then(|f| f.hashes.as_ref())
+                .and_then(|h| h.sha1.as_deref());
+
+            let is_up_to_date = (!latest.id.is_empty() && latest.id == current.id)
+                || latest.version_number == current.version_number
+                || latest_primary_sha1.is_some_and(|s| s.eq_ignore_ascii_case(&entry.sha1));
+
+            if is_up_to_date {
+                ModUpdateItem {
+                    filename: entry.filename,
+                    disabled: entry.disabled,
+                    sha1: entry.sha1,
+                    project_id,
+                    project_title,
+                    current_version: Some(current.version_number.clone()),
+                    latest_version: Some(latest.version_number.clone()),
+                    latest_filename: selected_file.map(|f| f.filename.clone()),
+                    download_url: selected_file.map(|f| f.url.clone()),
+                    status: ModUpdateStatus::UpToDate,
+                }
+            } else if let Some(file) = selected_file {
+                ModUpdateItem {
+                    filename: entry.filename,
+                    disabled: entry.disabled,
+                    sha1: entry.sha1,
+                    project_id,
+                    project_title,
+                    current_version: Some(current.version_number.clone()),
+                    latest_version: Some(latest.version_number.clone()),
+                    latest_filename: Some(file.filename.clone()),
+                    download_url: Some(file.url.clone()),
+                    status: ModUpdateStatus::UpdateAvailable,
+                }
+            } else {
+                ModUpdateItem {
+                    filename: entry.filename,
+                    disabled: entry.disabled,
+                    sha1: entry.sha1,
+                    project_id,
+                    project_title,
+                    current_version: Some(current.version_number.clone()),
+                    latest_version: Some(latest.version_number.clone()),
+                    latest_filename: None,
+                    download_url: None,
+                    status: ModUpdateStatus::Incompatible,
+                }
+            }
+        })
+        .collect();
+
+    Json(ModUpdateCheckResponse {
+        folder,
+        loader,
+        game_version,
+        items,
+    })
+    .into_response()
+}
+
+/// `POST /api/servers/{node_id}/{server_id}/mods/apply-updates`
+pub async fn apply_mod_updates(
+    State(state): State<AppState>,
+    Path((node_id, server_id)): Path<(String, String)>,
+    Json(req): Json<ModUpdateApplyRequest>,
+) -> Response {
+    let Some(node) = state.resolve_node(&node_id).await else {
+        return api_err(StatusCode::NOT_FOUND, format!("Unknown node '{node_id}'"));
+    };
+
+    let folder = req.folder.trim().trim_matches('/').to_string();
+    if folder.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "folder cannot be empty");
+    }
+
+    let base_url = node.url.trim_end_matches('/');
+    let encoded_server_id = urlencoding::encode(&server_id);
+    let download_url = format!("{base_url}/agent/servers/{encoded_server_id}/files/download-url");
+
+    let mut updated = Vec::new();
+    let mut failed = Vec::new();
+
+    for entry in req.updates {
+        let target_filename = if entry.old_filename.to_ascii_lowercase().ends_with(".disabled")
+            && !entry.new_filename.to_ascii_lowercase().ends_with(".disabled")
+        {
+            format!("{}.disabled", entry.new_filename)
+        } else {
+            entry.new_filename.clone()
+        };
+
+        let download_req = DownloadUrlRequest {
+            url: entry.download_url,
+            dest_dir: folder.clone(),
+            filename: target_filename.clone(),
+        };
+
+        let download_resp = match state
+            .http
+            .post(&download_url)
+            .bearer_auth(&node.token)
+            .timeout(AGENT_DOWNLOAD_TIMEOUT)
+            .json(&download_req)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                failed.push(format!("{}: {err}", entry.old_filename));
+                continue;
+            }
+        };
+
+        if !download_resp.status().is_success() {
+            let status = download_resp.status();
+            let body = download_resp.text().await.unwrap_or_default();
+            let reason = if body.is_empty() {
+                format!("HTTP {status}")
+            } else {
+                format!("HTTP {status}: {body}")
+            };
+            failed.push(format!("{}: {reason}", entry.old_filename));
+            continue;
+        }
+
+        if entry.old_filename != target_filename {
+            let old_path = format!("{folder}/{}", entry.old_filename);
+            let delete_url = format!(
+                "{base_url}/agent/servers/{encoded_server_id}/files?path={}",
+                urlencoding::encode(&old_path)
+            );
+            match state
+                .http
+                .delete(&delete_url)
+                .bearer_auth(&node.token)
+                .timeout(EXTERNAL_TIMEOUT)
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => {}
+                Ok(r) => {
+                    tracing::warn!(
+                        "Mod update downloaded '{}' on {}/{} but old file '{}' delete returned HTTP {}",
+                        target_filename,
+                        node_id,
+                        server_id,
+                        old_path,
+                        r.status()
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "Mod update downloaded '{}' on {}/{} but failed to delete old file '{}': {err}",
+                        target_filename,
+                        node_id,
+                        server_id,
+                        old_path
+                    );
+                }
+            }
+            updated.push(format!("{} -> {}", entry.old_filename, target_filename));
+        } else {
+            updated.push(target_filename);
+        }
+    }
+
+    Json(ModUpdateApplyResponse { updated, failed }).into_response()
 }

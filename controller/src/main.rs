@@ -154,6 +154,10 @@ async fn main() -> Result<()> {
             put(proxy::update_server_config),
         )
         .route(
+            "/api/servers/{node_id}/{server_id}/update",
+            post(proxy::update_server),
+        )
+        .route(
             "/api/servers/{node_id}/{server_id}/action",
             post(proxy::server_action),
         )
@@ -187,6 +191,14 @@ async fn main() -> Result<()> {
         .route(
             "/api/servers/{node_id}/{server_id}/mods/modrinth",
             post(modrinth::install_mod),
+        )
+        .route(
+            "/api/servers/{node_id}/{server_id}/mods/check-updates",
+            post(modrinth::check_mod_updates),
+        )
+        .route(
+            "/api/servers/{node_id}/{server_id}/mods/apply-updates",
+            post(modrinth::apply_mod_updates),
         )
         .route(
             "/api/loaders/{loader}/versions",

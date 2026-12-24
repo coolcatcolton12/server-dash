@@ -466,6 +466,41 @@ Resolves the best matching `.jar` release on Modrinth and streams it directly fr
 { "project_id": "AANobbMI", "loader": "fabric", "game_version": "1.21.4" }
 ```
 
+### `POST /api/servers/{node_id}/{server_id}/mods/check-updates`
+Hashes all `.jar` / `.jar.disabled` files inside the target folder (via agent `GET /agent/servers/{server_id}/files/hashes?path=`) and checks Modrinth batch APIs (`/v2/version_files` and `/v2/version_files/update`) to classify each file as `update_available`, `up_to_date`, `incompatible`, or `not_on_modrinth`.
+
+**Request Body (all fields optional; defaults inferred from server metadata):**
+```json
+{ "folder": "mods", "loader": "fabric", "game_version": "1.21.4" }
+```
+
+### `POST /api/servers/{node_id}/{server_id}/mods/apply-updates`
+Downloads selected updated `.jar` files (preserving `.disabled` suffix if disabled) and deletes replaced old files.
+
+**Request Body:**
+```json
+{
+  "folder": "mods",
+  "updates": [
+    {
+      "old_filename": "sodium-mc1.21.4-0.6.0.jar",
+      "new_filename": "sodium-mc1.21.4-0.6.5.jar",
+      "download_url": "https://cdn.modrinth.com/..."
+    }
+  ]
+}
+```
+
+### `POST /api/servers/{node_id}/{server_id}/update`
+Updates an offline server's software loader/version in-place (`vanilla`, `paper`, `fabric`, `forge`, `neoforge`, `horizon`), backing up the previous `.jar` or `horizon-server` binary to `.bak` and leaving worlds, mods, plugins, and configs untouched. Returns `409 Conflict` if the server is running.
+
+**Request Body:**
+```json
+{ "loader": "fabric", "version": "1.21.4" }
+```
+
+> **Note:** `GET /api/servers` now also returns `ram_min_mb`, `ram_max_mb` (auto-parsed from `-Xms`/`-Xmx` or `@user_jvm_args.txt`), normalized `cpu_percent` (`0.0..=100.0`), live `tps` (`0.0..=20.0`), `players_online`, and `max_players` (from local SLP ping + `server.properties`), plus auto-detected `loader`, `version`, and `port` when not explicitly set in `agent.toml`.
+
 ---
 
 ## Cross-Node File & Server Transfers

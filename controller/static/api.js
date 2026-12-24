@@ -228,6 +228,13 @@
       });
     },
 
+    updateServer(nodeId, serverId, payload) {
+      return requestJson(`${serverBase(nodeId, serverId)}/update`, {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+    },
+
     deleteServer(nodeId, serverId, deleteFiles = false) {
       return requestJson(`${serverBase(nodeId, serverId)}?delete_files=${deleteFiles ? 'true' : 'false'}`, {
         method: 'DELETE',
@@ -351,6 +358,20 @@
 
     installModrinth(nodeId, serverId, payload) {
       return requestJson(`${serverBase(nodeId, serverId)}/modrinth/install`, {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+    },
+
+    checkModUpdates(nodeId, serverId, payload) {
+      return requestJson(`${serverBase(nodeId, serverId)}/mods/check-updates`, {
+        method: 'POST',
+        body: JSON.stringify(payload || {}),
+      });
+    },
+
+    applyModUpdates(nodeId, serverId, payload) {
+      return requestJson(`${serverBase(nodeId, serverId)}/mods/apply-updates`, {
         method: 'POST',
         body: JSON.stringify(payload),
       });

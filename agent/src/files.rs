@@ -1,5 +1,6 @@
 //! Sandboxed file manager endpoints with strict canonical path traversal protection.
 
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use axum::{
@@ -10,8 +11,9 @@ use axum::{
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use serde::Deserialize;
+use sha1::{Digest, Sha1};
 use shared::{
-    ApiError, DownloadUrlRequest, FileEntry, FileListResponse, FileReadResponse,
+    ApiError, DownloadUrlRequest, FileEntry, FileHashEntry, FileListResponse, FileReadResponse,
     FileUploadResponse, FileWriteRequest, MkdirRequest, RenameFileRequest, ZipUploadResponse,
 };
 use tokio::io::AsyncWriteExt;
@@ -934,6 +936,110 @@ pub async fn download_from_url(
     })))
 }
 
+fn compute_jar_hashes(dir: &Path) -> ApiResult<Vec<FileHashEntry>> {
+    let read_dir = std::fs::read_dir(dir).map_err(|e| {
+        api_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to read directory: {e}"),
+        )
+    })?;
+
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut entries = Vec::new();
+
+    for entry_res in read_dir {
+        let entry = entry_res.map_err(|e| {
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Directory read error: {e}"),
+            )
+        })?;
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+
+        let filename = entry.file_name().to_string_lossy().into_owned();
+        let lower = filename.to_ascii_lowercase();
+        if !lower.ends_with(".jar") && !lower.ends_with(".jar.disabled") {
+            continue;
+        }
+        let disabled = lower.ends_with(".disabled");
+
+        let mut file = std::fs::File::open(entry.path()).map_err(|e| {
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to open '{filename}' for hashing: {e}"),
+            )
+        })?;
+        let mut hasher = Sha1::new();
+        loop {
+            let n = file.read(&mut buf).map_err(|e| {
+                api_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed reading '{filename}' for hashing: {e}"),
+                )
+            })?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+
+        entries.push(FileHashEntry {
+            filename,
+            sha1: hex::encode(hasher.finalize()),
+            size_bytes: meta.len(),
+            disabled,
+        });
+    }
+
+    entries.sort_by(|a, b| {
+        a.filename
+            .to_lowercase()
+            .cmp(&b.filename.to_lowercase())
+            .then_with(|| a.filename.cmp(&b.filename))
+    });
+
+    Ok(entries)
+}
+
+/// `GET /agent/servers/{server_id}/files/hashes?path=mods`
+pub async fn hash_files(
+    State(state): State<AppState>,
+    AxumPath(server_id): AxumPath<String>,
+    Query(query): Query<PathQuery>,
+) -> ApiResult<Json<Vec<FileHashEntry>>> {
+    let working_dir = get_working_dir(&state, &server_id).await?;
+    let folder = if query.path.trim().is_empty() {
+        "mods"
+    } else {
+        query.path.trim()
+    };
+
+    let (_, target) = resolve_sandboxed_path(&working_dir, folder, false)?;
+    let Ok(meta) = tokio::fs::metadata(&target).await else {
+        return Ok(Json(Vec::new()));
+    };
+    if !meta.is_dir() {
+        return Ok(Json(Vec::new()));
+    }
+
+    let target_dir = target.clone();
+    let entries = tokio::task::spawn_blocking(move || compute_jar_hashes(&target_dir))
+        .await
+        .map_err(|e| {
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Hashing task failed: {e}"),
+            )
+        })??;
+
+    Ok(Json(entries))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1008,5 +1114,27 @@ mod tests {
         assert!(wrapped_dest.join("manifest.json").is_file());
         assert!(wrapped_dest.join("mods/test.jar").is_file());
         assert!(!wrapped_dest.join("modpack").exists());
+    }
+
+    #[test]
+    fn computes_sha1_for_jar_and_disabled_jar_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("z-mod.jar"), b"hello").unwrap();
+        std::fs::write(tmp.path().join("a-mod.jar.disabled"), b"world").unwrap();
+        std::fs::write(tmp.path().join("readme.txt"), b"ignore").unwrap();
+        std::fs::create_dir_all(tmp.path().join("subdir.jar")).unwrap();
+
+        let entries = compute_jar_hashes(tmp.path()).unwrap();
+        assert_eq!(entries.len(), 2);
+
+        assert_eq!(entries[0].filename, "a-mod.jar.disabled");
+        assert!(entries[0].disabled);
+        assert_eq!(entries[0].size_bytes, 5);
+        assert_eq!(entries[0].sha1, "7c211433f02071597741e6ff5a8ea34789abbf43");
+
+        assert_eq!(entries[1].filename, "z-mod.jar");
+        assert!(!entries[1].disabled);
+        assert_eq!(entries[1].size_bytes, 5);
+        assert_eq!(entries[1].sha1, "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d");
     }
 }

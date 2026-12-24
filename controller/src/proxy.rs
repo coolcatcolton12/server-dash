@@ -19,7 +19,7 @@ use shared::{
     AddNodeRequest, AgentHostMetrics, AgentServerInfo, AggregatedServerInfo, ApiError,
     CreateServerRequest, FileWriteRequest, MkdirRequest, NodeInfo, NodeRole, PowerActionRequest,
     RenameFileRequest, TransferPullRequest, TransferRequest, TransferState, TransferStatus,
-    UpdateServerConfigRequest,
+    UpdateServerConfigRequest, UpdateServerRequest,
 };
 use tokio_tungstenite::tungstenite::{
     client::IntoClientRequest, Message as TungsteniteMessage,
@@ -484,6 +484,11 @@ pub async fn list_servers(State(state): State<AppState>) -> Response {
                         loader: s.loader,
                         version: s.version,
                         port: s.port,
+                        ram_min_mb: s.ram_min_mb,
+                        ram_max_mb: s.ram_max_mb,
+                        tps: s.tps,
+                        players_online: s.players_online,
+                        max_players: s.max_players,
                     })
                     .collect();
                 Some(mapped)
@@ -567,6 +572,36 @@ pub async fn update_server_config(
         .http
         .put(&url)
         .bearer_auth(&node.token)
+        .json(&body)
+        .send()
+        .await
+    {
+        Ok(res) => forward_json_response(res).await,
+        Err(err) => api_err(StatusCode::BAD_GATEWAY, format!("Agent unreachable: {err}")),
+    }
+}
+
+/// `POST /api/servers/{node_id}/{server_id}/update`
+pub async fn update_server(
+    State(state): State<AppState>,
+    Path((node_id, server_id)): Path<(String, String)>,
+    Json(body): Json<UpdateServerRequest>,
+) -> Response {
+    let node = match lookup_node(&state, &node_id).await {
+        Ok(n) => n,
+        Err(resp) => return resp,
+    };
+
+    let url = format!(
+        "{}/agent/servers/{}/update",
+        agent_base_url(&node),
+        urlencoding::encode(&server_id)
+    );
+    match state
+        .http
+        .post(&url)
+        .bearer_auth(&node.token)
+        .timeout(CREATE_SERVER_TIMEOUT)
         .json(&body)
         .send()
         .await
