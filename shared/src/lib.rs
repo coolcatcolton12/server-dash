@@ -572,3 +572,71 @@ impl ApiError {
         Self { error: msg.into() }
     }
 }
+
+/// Decode a standard base64 string (ignoring ASCII whitespace) without external crates.
+pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity((input.len() / 4) * 3);
+    let mut buf = [0u8; 4];
+    let mut buf_len = 0usize;
+    let mut pad = 0usize;
+
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if pad > 0 && b != b'=' {
+            return Err("Invalid base64: non-padding character after '='".to_string());
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => {
+                pad += 1;
+                0
+            }
+            _ => return Err(format!("Invalid base64 byte: 0x{b:02x}")),
+        };
+        buf[buf_len] = val;
+        buf_len += 1;
+        if buf_len == 4 {
+            if pad > 2 {
+                return Err("Invalid base64 padding".to_string());
+            }
+            out.push((buf[0] << 2) | (buf[1] >> 4));
+            if pad < 2 {
+                out.push((buf[1] << 4) | (buf[2] >> 2));
+            }
+            if pad == 0 {
+                out.push((buf[2] << 6) | buf[3]);
+            }
+            buf_len = 0;
+            pad = 0;
+        }
+    }
+
+    if buf_len != 0 {
+        return Err("Invalid base64 length".to_string());
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_standard_base64() {
+        assert_eq!(decode_base64("").unwrap(), b"");
+        assert_eq!(decode_base64("Zg==").unwrap(), b"f");
+        assert_eq!(decode_base64("Zm8=").unwrap(), b"fo");
+        assert_eq!(decode_base64("Zm9v").unwrap(), b"foo");
+        assert_eq!(
+            decode_base64("eyJ0YWdzIjpbXX0=\n").unwrap(),
+            br#"{"tags":[]}"#
+        );
+        assert!(decode_base64("not!valid").is_err());
+    }
+}

@@ -309,7 +309,8 @@ impl ManagedServer {
         }
 
         let cfg = self.config.read().await.clone();
-        let mut cmd = Command::new(&cfg.executable);
+        let resolved_executable = resolve_executable_path(&cfg.working_dir, &cfg.executable);
+        let mut cmd = Command::new(&resolved_executable);
         cmd.args(&cfg.args)
             .current_dir(&cfg.working_dir)
             .stdin(Stdio::piped())
@@ -856,6 +857,37 @@ fn extract_running_ms(text: &str) -> Option<u64> {
     } else {
         None
     }
+}
+
+fn resolve_executable_path(working_dir: &str, executable: &str) -> PathBuf {
+    let exe_path = PathBuf::from(executable);
+    let resolved = if exe_path.is_absolute() {
+        exe_path
+    } else {
+        let candidate = PathBuf::from(working_dir).join(&exe_path);
+        if candidate.is_file() {
+            candidate
+        } else {
+            exe_path
+        }
+    };
+
+    #[cfg(unix)]
+    if resolved.is_file() {
+        let wd = PathBuf::from(working_dir);
+        if resolved.starts_with(&wd) {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(&resolved) {
+                let mut perms = meta.permissions();
+                if perms.mode() & 0o111 == 0 {
+                    perms.set_mode(perms.mode() | 0o755);
+                    let _ = std::fs::set_permissions(&resolved, perms);
+                }
+            }
+        }
+    }
+
+    resolved
 }
 
 #[cfg(test)]

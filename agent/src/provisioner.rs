@@ -573,22 +573,76 @@ fn find_relative_file(
     best.map(|(_, rel)| rel)
 }
 
+fn platform_args_filename() -> &'static str {
+    if cfg!(windows) {
+        "win_args.txt"
+    } else {
+        "unix_args.txt"
+    }
+}
+
+fn find_loader_args_file(server_dir: &Path, lib_dir: &Path) -> Option<String> {
+    let primary = platform_args_filename();
+    let fallback = if primary == "win_args.txt" {
+        "unix_args.txt"
+    } else {
+        "win_args.txt"
+    };
+    find_relative_file(server_dir, lib_dir, primary)
+        .or_else(|| find_relative_file(server_dir, lib_dir, fallback))
+}
+
+fn parse_mc_version_key(ver: &str) -> Vec<u32> {
+    ver.split('.')
+        .map(|part| part.parse::<u32>().unwrap_or(0))
+        .collect()
+}
+
+fn newest_forge_promo_mc_version(promos: &HashMap<String, String>) -> Option<String> {
+    promos
+        .keys()
+        .filter_map(|k| {
+            k.strip_suffix("-recommended")
+                .or_else(|| k.strip_suffix("-latest"))
+        })
+        .filter(|mc| mc.bytes().next().is_some_and(|b| b.is_ascii_digit()))
+        .max_by(|a, b| parse_mc_version_key(a).cmp(&parse_mc_version_key(b)))
+        .map(str::to_string)
+}
+
 async fn install_forge_server(
     http: &reqwest::Client,
     dir: &Path,
     version: &str,
 ) -> ApiResult<(String, String)> {
-    let target_ver = if version.trim().is_empty() || version.eq_ignore_ascii_case("latest") {
-        resolve_mojang_latest_release(http).await?.0
-    } else {
-        version.trim().to_string()
-    };
-
+    let is_latest = version.trim().is_empty() || version.eq_ignore_ascii_case("latest");
     let promos: ForgePromosResponse = fetch_json(
         http,
         "https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json",
     )
     .await?;
+
+    let target_ver = if is_latest {
+        let mojang_latest = resolve_mojang_latest_release(http).await?.0;
+        if promos
+            .promos
+            .contains_key(&format!("{mojang_latest}-recommended"))
+            || promos
+                .promos
+                .contains_key(&format!("{mojang_latest}-latest"))
+        {
+            mojang_latest
+        } else {
+            newest_forge_promo_mc_version(&promos.promos).ok_or_else(|| {
+                api_err(
+                    StatusCode::BAD_GATEWAY,
+                    "Forge promotions metadata returned no Minecraft versions",
+                )
+            })?
+        }
+    } else {
+        version.trim().to_string()
+    };
 
     let forge_ver = promos
         .promos
@@ -625,7 +679,7 @@ async fn provision_forge(
     let (target_ver, _forge_ver) = install_forge_server(http, dir, version).await?;
 
     let forge_lib = dir.join("libraries/net/minecraftforge/forge");
-    if let Some(rel_args) = find_relative_file(dir, &forge_lib, "unix_args.txt") {
+    if let Some(rel_args) = find_loader_args_file(dir, &forge_lib) {
         return Ok((
             target_ver,
             "java".to_string(),
@@ -638,7 +692,16 @@ async fn provision_forge(
         ));
     }
 
+    if cfg!(windows) && dir.join("run.bat").exists() {
+        return Ok((
+            target_ver,
+            "cmd".to_string(),
+            vec!["/C".to_string(), "run.bat".to_string()],
+        ));
+    }
+
     if dir.join("run.sh").exists() {
+        mark_executable(&dir.join("run.sh"));
         return Ok((target_ver, "sh".to_string(), vec!["run.sh".to_string()]));
     }
 
@@ -652,7 +715,7 @@ async fn provision_forge(
 
     Err(api_err(
         StatusCode::INTERNAL_SERVER_ERROR,
-        "Forge installer completed, but no unix_args.txt, run.sh, or server jar was found",
+        "Forge installer completed, but no args file, run script, or server jar was found",
     ))
 }
 
@@ -661,19 +724,50 @@ struct NeoforgeVersionsResponse {
     versions: Vec<String>,
 }
 
-fn neoforge_prefix(mc_ver: &str) -> String {
+fn neoforge_prefixes(mc_ver: &str) -> Vec<String> {
     let trimmed = mc_ver.trim();
     if let Some(rest) = trimmed.strip_prefix("1.") {
         if rest.contains('.') {
-            format!("{rest}.")
+            vec![format!("{rest}.")]
         } else {
-            format!("{rest}.0.")
+            vec![format!("{rest}.0.")]
         }
     } else if trimmed.ends_with('.') {
-        trimmed.to_string()
+        vec![trimmed.to_string()]
+    } else if trimmed.matches('.').count() == 1 {
+        // Modern 2-part Minecraft version (e.g. "26.4") maps to NeoForge "26.4.0.<build>",
+        // falling back to "26.4." if no ".0." build exists.
+        vec![format!("{trimmed}.0."), format!("{trimmed}.")]
     } else {
-        format!("{trimmed}.")
+        vec![format!("{trimmed}.")]
     }
+}
+
+fn select_neoforge_version(versions: &[String], requested: &str) -> Option<String> {
+    let target_ver = requested.trim();
+    if target_ver.is_empty() || target_ver.eq_ignore_ascii_case("latest") {
+        return versions
+            .iter()
+            .rfind(|v| !v.contains("-beta"))
+            .or_else(|| versions.last())
+            .cloned();
+    }
+
+    for prefix in neoforge_prefixes(target_ver) {
+        let matching: Vec<&String> = versions
+            .iter()
+            .filter(|v| v.starts_with(&prefix))
+            .collect();
+        if !matching.is_empty() {
+            return matching
+                .iter()
+                .rfind(|v| !v.contains("-beta"))
+                .or_else(|| matching.last())
+                .map(|v| (*v).clone());
+        }
+    }
+
+    None
 }
 
 async fn install_neoforge_server(
@@ -688,26 +782,7 @@ async fn install_neoforge_server(
     .await?;
 
     let target_ver = version.trim().to_string();
-    let chosen_nf = if target_ver.is_empty() || target_ver.eq_ignore_ascii_case("latest") {
-        resp.versions
-            .iter()
-            .rfind(|v| !v.contains("-beta"))
-            .or_else(|| resp.versions.last())
-            .cloned()
-    } else {
-        let prefix = neoforge_prefix(&target_ver);
-        let matching: Vec<&String> = resp
-            .versions
-            .iter()
-            .filter(|v| v.starts_with(&prefix))
-            .collect();
-        matching
-            .iter()
-            .rfind(|v| !v.contains("-beta"))
-            .or_else(|| matching.last())
-            .map(|v| (*v).clone())
-    }
-    .ok_or_else(|| {
+    let chosen_nf = select_neoforge_version(&resp.versions, &target_ver).ok_or_else(|| {
         api_err(
             StatusCode::BAD_REQUEST,
             format!("No NeoForge release found for Minecraft '{target_ver}'"),
@@ -743,10 +818,10 @@ async fn provision_neoforge(
     let (resolved_ver, _chosen_nf) = install_neoforge_server(http, dir, version).await?;
 
     let nf_lib = dir.join("libraries/net/neoforged/neoforge");
-    let rel_args = find_relative_file(dir, &nf_lib, "unix_args.txt").ok_or_else(|| {
+    let rel_args = find_loader_args_file(dir, &nf_lib).ok_or_else(|| {
         api_err(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "NeoForge installer completed, but unix_args.txt was not generated",
+            "NeoForge installer completed, but no args file was generated",
         )
     })?;
 
@@ -762,6 +837,34 @@ async fn provision_neoforge(
     ))
 }
 
+const HORIZON_DIST_URL: &str = "https://dl.playhorizon.dev/dist/releases.json";
+const HORIZON_DEFAULT_DIST_BASE: &str = "https://dl.playhorizon.dev/{tag}/{file}";
+
+#[derive(Deserialize)]
+struct HorizonDistEnvelope {
+    payload: String,
+}
+
+#[derive(Deserialize)]
+struct HorizonDistPayload {
+    #[serde(default)]
+    bases: Vec<String>,
+    #[serde(default)]
+    tags: Vec<HorizonDistTag>,
+}
+
+#[derive(Deserialize)]
+struct HorizonDistTag {
+    tag: String,
+    #[serde(default)]
+    files: Vec<HorizonDistFile>,
+}
+
+#[derive(Deserialize)]
+struct HorizonDistFile {
+    name: String,
+}
+
 #[derive(Deserialize)]
 struct GitHubRelease {
     tag_name: String,
@@ -773,6 +876,12 @@ struct GitHubRelease {
 struct GitHubAsset {
     name: String,
     browser_download_url: String,
+}
+
+struct ResolvedHorizonAsset {
+    tag: String,
+    filename: String,
+    download_urls: Vec<String>,
 }
 
 fn validate_github_repo(repo: &str) -> ApiResult<&str> {
@@ -796,45 +905,152 @@ fn validate_github_repo(repo: &str) -> ApiResult<&str> {
     Ok(trimmed)
 }
 
-fn select_horizon_asset(assets: &[GitHubAsset]) -> Option<&GitHubAsset> {
-    let os_tokens: &[&str] = match std::env::consts::OS {
+fn is_ignored_horizon_asset(lower: &str) -> bool {
+    let ignored_suffixes = [
+        ".sha256", ".sha512", ".sig", ".asc", ".txt", ".md", ".json", ".dmg", ".appimage",
+    ];
+    if ignored_suffixes.iter().any(|ext| lower.ends_with(ext)) {
+        return true;
+    }
+    lower.contains("launcher")
+        || lower.contains("source")
+        || lower.contains("setup")
+        || lower.starts_with("api-")
+        || lower.starts_with("engine-")
+        || lower.starts_with("runtime-")
+        || lower.starts_with("build-data")
+}
+
+fn score_horizon_asset_for_platform(name: &str, os: &str, arch: &str) -> Option<i32> {
+    let lower = name.to_ascii_lowercase();
+    if is_ignored_horizon_asset(&lower) {
+        return None;
+    }
+
+    let preferred: &[&str] = match (os, arch) {
+        ("linux", "x86_64") => &[
+            "horizon-server-linux-x86_64.tar.gz",
+            "horizon-linux-x86_64.tar.gz",
+            "horizon-linux-musl-x86_64.tar.gz",
+        ],
+        ("windows", "x86_64") => &[
+            "horizon-server-windows-x64.zip",
+            "horizon-windows-x64.zip",
+        ],
+        ("windows", "aarch64") => &[
+            "horizon-server-windows-arm64.zip",
+            "horizon-windows-arm64.zip",
+            "horizon-server-windows-x64.zip",
+            "horizon-windows-x64.zip",
+        ],
+        ("macos", "aarch64") => &["horizon-server-macos-arm64.zip", "horizon-macos-arm64.zip"],
+        ("macos", "x86_64") => &["horizon-server-macos-x64.zip", "horizon-macos-x64.zip"],
+        _ => &[],
+    };
+
+    for (idx, exact) in preferred.iter().enumerate() {
+        if lower == *exact {
+            return Some(1000 - (idx as i32) * 20);
+        }
+    }
+
+    let os_tokens: &[&str] = match os {
         "linux" => &["linux", "unknown-linux"],
         "windows" => &["windows", "win64", "pc-windows"],
         "macos" => &["macos", "darwin", "apple-darwin", "osx"],
         other => &[other],
     };
-    let arch_tokens: &[&str] = match std::env::consts::ARCH {
+    let arch_tokens: &[&str] = match arch {
         "x86_64" => &["x86_64", "amd64", "x64"],
         "aarch64" => &["aarch64", "arm64"],
         other => &[other],
     };
 
-    let ignored_suffixes = [".sha256", ".sha512", ".sig", ".asc", ".txt", ".md", ".json"];
+    if !os_tokens.iter().any(|tok| lower.contains(tok)) {
+        return None;
+    }
 
+    let arch_match = arch_tokens.iter().any(|tok| lower.contains(tok));
+    if !arch_match {
+        // Only allow x64 emulation fallback on Windows ARM64.
+        if !(os == "windows" && arch == "aarch64" && (lower.contains("x64") || lower.contains("x86_64"))) {
+            return None;
+        }
+    }
+
+    let mut score = if arch_match { 200 } else { 100 };
+    if lower.contains("horizon-server") {
+        score += 100;
+    } else if lower.contains("horizon") {
+        score += 40;
+    }
+    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        score += 20;
+    } else if lower.ends_with(".zip") {
+        score += 15;
+    }
+    Some(score)
+}
+
+fn select_horizon_github_asset_for<'a>(
+    assets: &'a [GitHubAsset],
+    os: &str,
+    arch: &str,
+) -> Option<&'a GitHubAsset> {
     assets
         .iter()
         .filter_map(|asset| {
-            let lower = asset.name.to_ascii_lowercase();
-            if ignored_suffixes.iter().any(|ext| lower.ends_with(ext)) {
-                return None;
-            }
-            let os_match = os_tokens.iter().any(|tok| lower.contains(tok));
-            if !os_match {
-                return None;
-            }
-            let arch_match = arch_tokens.iter().any(|tok| lower.contains(tok));
-            let mut score = if arch_match { 100 } else { 10 };
-            if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
-                score += 20;
-            } else if lower.ends_with(".zip") {
-                score += 15;
-            } else if lower.contains("horizon") {
-                score += 10;
-            }
-            Some((score, asset))
+            score_horizon_asset_for_platform(&asset.name, os, arch).map(|score| (score, asset))
         })
         .max_by_key(|(score, _)| *score)
         .map(|(_, asset)| asset)
+}
+
+fn select_horizon_dist_asset_for(
+    payload: &HorizonDistPayload,
+    requested_version: &str,
+    os: &str,
+    arch: &str,
+) -> Option<ResolvedHorizonAsset> {
+    let req = requested_version.trim();
+    let want_latest = req.is_empty()
+        || req.eq_ignore_ascii_case("latest")
+        || req.eq_ignore_ascii_case("nightly");
+
+    let bases: Vec<&str> = if payload.bases.is_empty() {
+        vec![HORIZON_DEFAULT_DIST_BASE]
+    } else {
+        payload.bases.iter().map(String::as_str).collect()
+    };
+
+    for tag_entry in &payload.tags {
+        if tag_entry.tag.starts_with("launcher@") || tag_entry.tag.starts_with("sdk-") {
+            continue;
+        }
+        if !want_latest && tag_entry.tag != req {
+            continue;
+        }
+        let best_file = tag_entry
+            .files
+            .iter()
+            .filter_map(|f| score_horizon_asset_for_platform(&f.name, os, arch).map(|s| (s, f)))
+            .max_by_key(|(s, _)| *s)
+            .map(|(_, f)| f);
+
+        if let Some(file) = best_file {
+            let download_urls = bases
+                .iter()
+                .map(|b| b.replace("{tag}", &tag_entry.tag).replace("{file}", &file.name))
+                .collect();
+            return Some(ResolvedHorizonAsset {
+                tag: tag_entry.tag.clone(),
+                filename: file.name.clone(),
+                download_urls,
+            });
+        }
+    }
+
+    None
 }
 
 fn extract_targz_safe(archive_path: &Path, dest_dir: &Path) -> Result<usize, String> {
@@ -916,6 +1132,28 @@ fn mark_executable(path: &Path) {
 #[cfg(not(unix))]
 fn mark_executable(_path: &Path) {}
 
+const HORIZON_SIBLING_BINARIES: &[&str] = &[
+    "horizon-server",
+    "horizon-server.exe",
+    "horizon-engine",
+    "horizon-engine.exe",
+    "horizon-client",
+    "horizon-client.exe",
+    "horizon-prepare",
+    "horizon-prepare.exe",
+    "horizon",
+    "horizon.exe",
+];
+
+fn mark_horizon_binaries_executable(dir: &Path) {
+    for name in HORIZON_SIBLING_BINARIES {
+        let p = dir.join(name);
+        if p.is_file() {
+            mark_executable(&p);
+        }
+    }
+}
+
 fn find_horizon_binary(dir: &Path) -> Option<PathBuf> {
     let candidates = if cfg!(windows) {
         ["horizon-server.exe", "horizon.exe", "horizon-server", "horizon"]
@@ -926,7 +1164,7 @@ fn find_horizon_binary(dir: &Path) -> Option<PathBuf> {
     for name in candidates {
         let direct = dir.join(name);
         if direct.is_file() {
-            mark_executable(&direct);
+            mark_horizon_binaries_executable(dir);
             return Some(direct);
         }
     }
@@ -939,7 +1177,7 @@ fn find_horizon_binary(dir: &Path) -> Option<PathBuf> {
                 for name in candidates {
                     let nested = sub.join(name);
                     if nested.is_file() {
-                        mark_executable(&nested);
+                        mark_horizon_binaries_executable(&sub);
                         return Some(nested);
                     }
                 }
@@ -950,26 +1188,53 @@ fn find_horizon_binary(dir: &Path) -> Option<PathBuf> {
     None
 }
 
-async fn fetch_github_release(http: &reqwest::Client, repo: &str) -> ApiResult<GitHubRelease> {
-    let latest_url = format!("https://api.github.com/repos/{repo}/releases/latest");
-    let resp = http
-        .get(&latest_url)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .map_err(|e| api_err(StatusCode::BAD_GATEWAY, format!("GitHub API error: {e}")))?;
+async fn resolve_horizon_dist_asset(
+    http: &reqwest::Client,
+    requested_version: &str,
+) -> ApiResult<ResolvedHorizonAsset> {
+    let env: HorizonDistEnvelope = fetch_json(http, HORIZON_DIST_URL).await?;
+    let decoded = shared::decode_base64(&env.payload).map_err(|e| {
+        api_err(
+            StatusCode::BAD_GATEWAY,
+            format!("Invalid base64 payload from Horizon releases feed: {e}"),
+        )
+    })?;
+    let payload: HorizonDistPayload = serde_json::from_slice(&decoded).map_err(|e| {
+        api_err(
+            StatusCode::BAD_GATEWAY,
+            format!("Invalid JSON payload in Horizon releases feed: {e}"),
+        )
+    })?;
 
-    if resp.status().is_success() {
-        return resp.json::<GitHubRelease>().await.map_err(|e| {
-            api_err(
-                StatusCode::BAD_GATEWAY,
-                format!("Invalid GitHub release JSON: {e}"),
-            )
-        });
-    }
+    select_horizon_dist_asset_for(
+        &payload,
+        requested_version,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
+    .ok_or_else(|| {
+        api_err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "No prebuilt Horizon server archive found for {}/{} (version '{}') on playhorizon.dev. On unsupported architectures (such as Linux ARM64), build from source or upload a server .zip via Import Zip.",
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                if requested_version.trim().is_empty() {
+                    "latest"
+                } else {
+                    requested_version.trim()
+                }
+            ),
+        )
+    })
+}
 
-    // Fallback to `/releases` in case only prereleases exist.
-    let list_url = format!("https://api.github.com/repos/{repo}/releases?per_page=5");
+async fn resolve_horizon_github_asset(
+    http: &reqwest::Client,
+    repo: &str,
+    requested_version: &str,
+) -> ApiResult<ResolvedHorizonAsset> {
+    let list_url = format!("https://api.github.com/repos/{repo}/releases?per_page=20");
     let list_resp = http
         .get(&list_url)
         .header("Accept", "application/vnd.github+json")
@@ -981,7 +1246,7 @@ async fn fetch_github_release(http: &reqwest::Client, repo: &str) -> ApiResult<G
         return Err(api_err(
             StatusCode::BAD_REQUEST,
             format!(
-                "No prebuilt Horizon release found in '{repo}' (GitHub returned {}). Upload a server .zip via Import Zip or provide a custom horizon_repo.",
+                "No prebuilt Horizon release found in '{repo}' (GitHub returned {}). Leave horizon_repo empty to use official playhorizon.dev builds or upload a server .zip via Import Zip.",
                 list_resp.status()
             ),
         ));
@@ -994,44 +1259,100 @@ async fn fetch_github_release(http: &reqwest::Client, repo: &str) -> ApiResult<G
         )
     })?;
 
-    releases.into_iter().next().ok_or_else(|| {
-        api_err(
-            StatusCode::BAD_REQUEST,
-            format!(
-                "Repository '{repo}' has no published releases. Upload a server .zip via Import Zip or provide a custom horizon_repo."
-            ),
-        )
-    })
+    let req = requested_version.trim();
+    let want_latest = req.is_empty()
+        || req.eq_ignore_ascii_case("latest")
+        || req.eq_ignore_ascii_case("nightly");
+
+    for release in releases {
+        if release.tag_name.starts_with("launcher@") || release.tag_name.starts_with("sdk-") {
+            continue;
+        }
+        if !want_latest && release.tag_name != req {
+            continue;
+        }
+        if let Some(asset) = select_horizon_github_asset_for(
+            &release.assets,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+        ) {
+            return Ok(ResolvedHorizonAsset {
+                tag: release.tag_name,
+                filename: asset.name.clone(),
+                download_urls: vec![asset.browser_download_url.clone()],
+            });
+        }
+    }
+
+    Err(api_err(
+        StatusCode::BAD_REQUEST,
+        format!(
+            "No prebuilt Horizon server binary asset found for {}/{} in '{repo}' (version '{}').",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            if req.is_empty() { "latest" } else { req }
+        ),
+    ))
+}
+
+async fn resolve_horizon_asset(
+    http: &reqwest::Client,
+    horizon_repo: Option<&str>,
+    requested_version: &str,
+) -> ApiResult<ResolvedHorizonAsset> {
+    if let Some(raw_repo) = horizon_repo.map(str::trim).filter(|s| !s.is_empty()) {
+        let repo = validate_github_repo(raw_repo)?;
+        resolve_horizon_github_asset(http, repo, requested_version).await
+    } else {
+        resolve_horizon_dist_asset(http, requested_version).await
+    }
+}
+
+async fn download_from_any_url(
+    http: &reqwest::Client,
+    urls: &[String],
+    dest: &Path,
+) -> ApiResult<()> {
+    let mut last_err = None;
+    for url in urls {
+        match download_to_file(http, url, dest).await {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        api_err(StatusCode::BAD_GATEWAY, "No download URLs available for Horizon asset")
+    }))
+}
+
+fn render_horizon_server_toml(name: &str, port: u16) -> String {
+    let escaped_motd = name.replace('\\', "\\\\").replace('"', "\\\"");
+    format!(
+        "[server]\n\
+         motd = \"{escaped_motd}\"\n\
+         port = {port}\n\
+         max_players = 20\n\
+         online_mode = true\n\
+         whitelist = false\n\
+         \n\
+         [world]\n\
+         name = \"world\"\n"
+    )
 }
 
 async fn provision_horizon(
     http: &reqwest::Client,
     dir: &Path,
+    server_name: &str,
+    port: Option<u16>,
     horizon_repo: Option<&str>,
     requested_version: &str,
 ) -> ApiResult<(String, String, Vec<String>)> {
-    let raw_repo = horizon_repo
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Far-Beyond-Dev/Horizon");
-    let repo = validate_github_repo(raw_repo)?;
+    let resolved = resolve_horizon_asset(http, horizon_repo, requested_version).await?;
 
-    let release = fetch_github_release(http, repo).await?;
-    let asset = select_horizon_asset(&release.assets).ok_or_else(|| {
-        api_err(
-            StatusCode::BAD_REQUEST,
-            format!(
-                "No prebuilt Horizon binary asset found for {}/{} in '{repo}' release '{}'. Upload a server .zip via Import Zip or provide a custom horizon_repo.",
-                std::env::consts::OS,
-                std::env::consts::ARCH,
-                release.tag_name
-            ),
-        )
-    })?;
-
-    let lower_name = asset.name.to_ascii_lowercase();
-    let download_path = dir.join(&asset.name);
-    download_to_file(http, &asset.browser_download_url, &download_path).await?;
+    let lower_name = resolved.filename.to_ascii_lowercase();
+    let download_path = dir.join(&resolved.filename);
+    download_from_any_url(http, &resolved.download_urls, &download_path).await?;
 
     if lower_name.ends_with(".tar.gz") || lower_name.ends_with(".tgz") {
         let src = download_path.clone();
@@ -1066,49 +1387,37 @@ async fn provision_horizon(
             StatusCode::BAD_REQUEST,
             format!(
                 "Downloaded Horizon asset '{}' did not contain a 'horizon-server' binary. Upload a server .zip via Import Zip or pass a custom executable.",
-                asset.name
+                resolved.filename
             ),
         )
     })?;
 
-    let resolved_ver = if requested_version.trim().is_empty()
-        || requested_version.eq_ignore_ascii_case("latest")
-    {
-        release.tag_name
-    } else {
-        requested_version.trim().to_string()
-    };
+    // Auto-configure Horizon's server.toml if not already present.
+    let toml_path = dir.join("server.toml");
+    if !tokio::fs::try_exists(&toml_path).await.unwrap_or(false) {
+        let content = render_horizon_server_toml(server_name, port.unwrap_or(25565));
+        tokio::fs::write(&toml_path, content).await.map_err(|e| {
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed writing Horizon server.toml: {e}"),
+            )
+        })?;
+    }
 
     Ok((
-        resolved_ver,
+        resolved.tag,
         bin_path.to_string_lossy().into_owned(),
-        vec!["start".to_string(), "--dir".to_string(), ".".to_string()],
+        vec!["run".to_string(), "--dir".to_string(), ".".to_string()],
     ))
 }
 
 async fn update_horizon_binary(
     http: &reqwest::Client,
     dir: &Path,
+    requested_version: &str,
     horizon_repo: Option<&str>,
 ) -> ApiResult<String> {
-    let raw_repo = horizon_repo
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Far-Beyond-Dev/Horizon");
-    let repo = validate_github_repo(raw_repo)?;
-
-    let release = fetch_github_release(http, repo).await?;
-    let asset = select_horizon_asset(&release.assets).ok_or_else(|| {
-        api_err(
-            StatusCode::BAD_REQUEST,
-            format!(
-                "No prebuilt Horizon binary asset found for {}/{} in '{repo}' release '{}'.",
-                std::env::consts::OS,
-                std::env::consts::ARCH,
-                release.tag_name
-            ),
-        )
-    })?;
+    let resolved = resolve_horizon_asset(http, horizon_repo, requested_version).await?;
 
     let staging_dir = std::env::temp_dir().join(format!("horizon-update-{}", uuid::Uuid::new_v4()));
     tokio::fs::create_dir_all(&staging_dir).await.map_err(|e| {
@@ -1118,10 +1427,10 @@ async fn update_horizon_binary(
         )
     })?;
 
-    let lower_name = asset.name.to_ascii_lowercase();
-    let download_path = staging_dir.join(&asset.name);
+    let lower_name = resolved.filename.to_ascii_lowercase();
+    let download_path = staging_dir.join(&resolved.filename);
     let stage_res: ApiResult<PathBuf> = async {
-        download_to_file(http, &asset.browser_download_url, &download_path).await?;
+        download_from_any_url(http, &resolved.download_urls, &download_path).await?;
 
         if lower_name.ends_with(".tar.gz") || lower_name.ends_with(".tgz") {
             let src = download_path.clone();
@@ -1141,7 +1450,7 @@ async fn update_horizon_binary(
                     StatusCode::BAD_REQUEST,
                     format!(
                         "Downloaded Horizon asset '{}' did not contain a 'horizon-server' binary",
-                        asset.name
+                        resolved.filename
                     ),
                 )
             })
@@ -1164,7 +1473,7 @@ async fn update_horizon_binary(
                     StatusCode::BAD_REQUEST,
                     format!(
                         "Downloaded Horizon asset '{}' did not contain a 'horizon-server' binary",
-                        asset.name
+                        resolved.filename
                     ),
                 )
             })
@@ -1196,16 +1505,30 @@ async fn update_horizon_binary(
     }
 
     let copy_res = tokio::fs::copy(&staged_bin, &dest_bin).await;
-    let _ = tokio::fs::remove_dir_all(&staging_dir).await;
-    copy_res.map_err(|e| {
-        api_err(
+    if let Err(e) = copy_res {
+        let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+        return Err(api_err(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Failed replacing Horizon binary '{}': {e}", dest_bin.display()),
-        )
-    })?;
+        ));
+    }
 
+    // Also update sibling Horizon binaries (horizon-engine, horizon-client, horizon-prepare)
+    // so the supervisor and engine stay in lockstep across upgrades.
+    if let (Some(staged_dir), Some(dest_dir)) = (staged_bin.parent(), dest_bin.parent()) {
+        for sibling in HORIZON_SIBLING_BINARIES {
+            let src_sib = staged_dir.join(sibling);
+            if src_sib.is_file() && src_sib != staged_bin {
+                let dst_sib = dest_dir.join(sibling);
+                let _ = tokio::fs::copy(&src_sib, &dst_sib).await;
+                mark_executable(&dst_sib);
+            }
+        }
+    }
+
+    let _ = tokio::fs::remove_dir_all(&staging_dir).await;
     mark_executable(&dest_bin);
-    Ok(release.tag_name)
+    Ok(resolved.tag)
 }
 
 fn jvm_jar_args(ram_min: u32, ram_max: u32, jar_name: &str) -> Vec<String> {
@@ -1239,12 +1562,12 @@ pub(crate) fn detect_server_launch(dir: &Path) -> (String, Vec<String>) {
     if let Some(horizon_bin) = find_horizon_binary(dir) {
         return (
             horizon_bin.to_string_lossy().into_owned(),
-            vec!["start".to_string(), "--dir".to_string(), ".".to_string()],
+            vec!["run".to_string(), "--dir".to_string(), ".".to_string()],
         );
     }
 
     let nf_lib = dir.join("libraries/net/neoforged/neoforge");
-    if let Some(rel_args) = find_relative_file(dir, &nf_lib, "unix_args.txt") {
+    if let Some(rel_args) = find_loader_args_file(dir, &nf_lib) {
         return (
             "java".to_string(),
             vec![
@@ -1257,7 +1580,7 @@ pub(crate) fn detect_server_launch(dir: &Path) -> (String, Vec<String>) {
     }
 
     let forge_lib = dir.join("libraries/net/minecraftforge/forge");
-    if let Some(rel_args) = find_relative_file(dir, &forge_lib, "unix_args.txt") {
+    if let Some(rel_args) = find_loader_args_file(dir, &forge_lib) {
         return (
             "java".to_string(),
             vec![
@@ -1359,8 +1682,8 @@ pub async fn create_server(
             }
         }
 
-        let ram_min = req.ram_min_mb.unwrap_or(1024);
-        let ram_max = req.ram_max_mb.unwrap_or(4096);
+        let ram_min = req.ram_min_mb.unwrap_or(1024).max(128);
+        let ram_max = req.ram_max_mb.unwrap_or(4096).max(ram_min);
 
         match req.loader {
             ServerLoader::Vanilla => {
@@ -1382,6 +1705,8 @@ pub async fn create_server(
                 provision_horizon(
                     &state.http,
                     &target_dir,
+                    &name,
+                    req.port,
                     req.horizon_repo.as_deref(),
                     &req.version,
                 )
@@ -1774,7 +2099,7 @@ fn detect_target_jar(args: &[String], default_jar: &str) -> String {
     default_jar.to_string()
 }
 
-fn replace_unix_args_arg(
+fn replace_loader_args_arg(
     current_args: &[String],
     prefix: &str,
     rel_args: &str,
@@ -1783,7 +2108,9 @@ fn replace_unix_args_arg(
     let mut replaced = false;
     for arg in &mut new_args {
         let norm = arg.replace('\\', "/");
-        if norm.starts_with(prefix) && norm.ends_with("/unix_args.txt") {
+        if norm.starts_with(prefix)
+            && (norm.ends_with("/unix_args.txt") || norm.ends_with("/win_args.txt"))
+        {
             *arg = format!("@{rel_args}");
             replaced = true;
         }
@@ -1874,18 +2201,20 @@ pub async fn update_server(
             ServerLoader::Forge => {
                 let (target_ver, forge_ver) =
                     install_forge_server(&state.http, &working_dir, &req.version).await?;
+                let args_file = platform_args_filename();
                 let exact_rel =
-                    format!("libraries/net/minecraftforge/forge/{target_ver}-{forge_ver}/unix_args.txt");
+                    format!("libraries/net/minecraftforge/forge/{target_ver}-{forge_ver}/{args_file}");
                 let forge_lib = working_dir.join("libraries/net/minecraftforge/forge");
                 let rel_args = if working_dir.join(&exact_rel).is_file() {
                     Some(exact_rel)
                 } else {
-                    find_relative_file(&working_dir, &forge_lib, "unix_args.txt")
+                    find_loader_args_file(&working_dir, &forge_lib)
                 };
 
                 let new_args_opt = if let Some(rel) = rel_args {
-                    replace_unix_args_arg(&cfg.args, "@libraries/net/minecraftforge/forge/", &rel)
+                    replace_loader_args_arg(&cfg.args, "@libraries/net/minecraftforge/forge/", &rel)
                 } else if working_dir.join("run.sh").exists()
+                    || working_dir.join("run.bat").exists()
                     || find_first_matching_jar(&working_dir, &["forge-", "minecraft_server"])
                         .is_some()
                 {
@@ -1893,7 +2222,7 @@ pub async fn update_server(
                 } else {
                     return Err(api_err(
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        "Forge installer completed, but no unix_args.txt, run.sh, or server jar was found",
+                        "Forge installer completed, but no args file, run script, or server jar was found",
                     ));
                 };
                 Ok((target_ver, new_args_opt))
@@ -1901,27 +2230,29 @@ pub async fn update_server(
             ServerLoader::Neoforge => {
                 let (resolved_ver, chosen_nf) =
                     install_neoforge_server(&state.http, &working_dir, &req.version).await?;
+                let args_file = platform_args_filename();
                 let exact_rel =
-                    format!("libraries/net/neoforged/neoforge/{chosen_nf}/unix_args.txt");
+                    format!("libraries/net/neoforged/neoforge/{chosen_nf}/{args_file}");
                 let nf_lib = working_dir.join("libraries/net/neoforged/neoforge");
                 let rel_args = if working_dir.join(&exact_rel).is_file() {
                     exact_rel
                 } else {
-                    find_relative_file(&working_dir, &nf_lib, "unix_args.txt").ok_or_else(|| {
+                    find_loader_args_file(&working_dir, &nf_lib).ok_or_else(|| {
                         api_err(
                             StatusCode::INTERNAL_SERVER_ERROR,
-                            "NeoForge installer completed, but unix_args.txt was not generated",
+                            "NeoForge installer completed, but no args file was generated",
                         )
                     })?
                 };
                 let new_args_opt =
-                    replace_unix_args_arg(&cfg.args, "@libraries/net/neoforged/neoforge/", &rel_args);
+                    replace_loader_args_arg(&cfg.args, "@libraries/net/neoforged/neoforge/", &rel_args);
                 Ok((resolved_ver, new_args_opt))
             }
             ServerLoader::Horizon => {
                 let resolved_ver = update_horizon_binary(
                     &state.http,
                     &working_dir,
+                    &req.version,
                     req.horizon_repo.as_deref(),
                 )
                 .await?;
@@ -1995,4 +2326,182 @@ pub async fn update_server(
         }),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn sample_horizon_payload() -> HorizonDistPayload {
+        HorizonDistPayload {
+            bases: vec!["https://dl.playhorizon.dev/{tag}/{file}".to_string()],
+            tags: vec![
+                HorizonDistTag {
+                    tag: "launcher@0.2.133".to_string(),
+                    files: vec![HorizonDistFile {
+                        name: "horizon-launcher-linux-x86_64.tar.gz".to_string(),
+                    }],
+                },
+                HorizonDistTag {
+                    tag: "sdk-0342a42".to_string(),
+                    files: vec![HorizonDistFile {
+                        name: "engine-x86_64-unknown-linux-gnu-server.tar.xz".to_string(),
+                    }],
+                },
+                HorizonDistTag {
+                    tag: "nightly-2026-12-25-0342a42".to_string(),
+                    files: vec![
+                        HorizonDistFile {
+                            name: "horizon-linux-x86_64.tar.gz".to_string(),
+                        },
+                        HorizonDistFile {
+                            name: "horizon-server-linux-x86_64.tar.gz".to_string(),
+                        },
+                        HorizonDistFile {
+                            name: "horizon-windows-x64.zip".to_string(),
+                        },
+                        HorizonDistFile {
+                            name: "horizon-windows-arm64.zip".to_string(),
+                        },
+                        HorizonDistFile {
+                            name: "horizon-macos-arm64.zip".to_string(),
+                        },
+                        HorizonDistFile {
+                            name: "horizon-source.tar.gz".to_string(),
+                        },
+                    ],
+                },
+                HorizonDistTag {
+                    tag: "nightly-2026-12-24-ee172b7".to_string(),
+                    files: vec![HorizonDistFile {
+                        name: "horizon-server-linux-x86_64.tar.gz".to_string(),
+                    }],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn horizon_dist_selects_platform_server_asset_and_skips_launcher() {
+        let payload = sample_horizon_payload();
+
+        let linux = select_horizon_dist_asset_for(&payload, "latest", "linux", "x86_64").unwrap();
+        assert_eq!(linux.tag, "nightly-2026-12-25-0342a42");
+        assert_eq!(linux.filename, "horizon-server-linux-x86_64.tar.gz");
+        assert_eq!(
+            linux.download_urls,
+            vec!["https://dl.playhorizon.dev/nightly-2026-12-25-0342a42/horizon-server-linux-x86_64.tar.gz"]
+        );
+
+        let win_x64 = select_horizon_dist_asset_for(&payload, "latest", "windows", "x86_64").unwrap();
+        assert_eq!(win_x64.filename, "horizon-windows-x64.zip");
+
+        let win_arm = select_horizon_dist_asset_for(&payload, "latest", "windows", "aarch64").unwrap();
+        assert_eq!(win_arm.filename, "horizon-windows-arm64.zip");
+
+        let pinned = select_horizon_dist_asset_for(
+            &payload,
+            "nightly-2026-12-24-ee172b7",
+            "linux",
+            "x86_64",
+        )
+        .unwrap();
+        assert_eq!(pinned.tag, "nightly-2026-12-24-ee172b7");
+
+        // Linux aarch64 has no prebuilt archive in the sample feed.
+        assert!(select_horizon_dist_asset_for(&payload, "latest", "linux", "aarch64").is_none());
+    }
+
+    #[test]
+    fn horizon_github_selector_ignores_launcher_and_source() {
+        let assets = vec![
+            GitHubAsset {
+                name: "horizon-launcher-linux-x86_64.tar.gz".to_string(),
+                browser_download_url: "https://example.invalid/launcher.tar.gz".to_string(),
+            },
+            GitHubAsset {
+                name: "horizon-source.tar.gz".to_string(),
+                browser_download_url: "https://example.invalid/source.tar.gz".to_string(),
+            },
+            GitHubAsset {
+                name: "horizon-server-linux-x86_64.tar.gz.sha256".to_string(),
+                browser_download_url: "https://example.invalid/sha".to_string(),
+            },
+        ];
+        assert!(select_horizon_github_asset_for(&assets, "linux", "x86_64").is_none());
+    }
+
+    #[test]
+    fn renders_valid_horizon_server_toml() {
+        let content = render_horizon_server_toml("Colton's \"Horizon\" SMP", 25577);
+        let parsed: toml::Value = toml::from_str(&content).expect("valid TOML");
+        assert_eq!(parsed["server"]["port"].as_integer(), Some(25577));
+        assert_eq!(
+            parsed["server"]["motd"].as_str(),
+            Some("Colton's \"Horizon\" SMP")
+        );
+    }
+
+    #[test]
+    fn selects_neoforge_versions_for_legacy_and_modern_mc() {
+        let versions: Vec<String> = vec![
+            "21.0.167",
+            "21.4.123-beta",
+            "21.4.124",
+            "26.4.0.34-beta",
+            "26.4.1.5-beta",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        assert_eq!(select_neoforge_version(&versions, "1.21").as_deref(), Some("21.0.167"));
+        assert_eq!(select_neoforge_version(&versions, "1.21.4").as_deref(), Some("21.4.124"));
+        assert_eq!(select_neoforge_version(&versions, "26.4").as_deref(), Some("26.4.0.34-beta"));
+        assert_eq!(select_neoforge_version(&versions, "26.4.1").as_deref(), Some("26.4.1.5-beta"));
+        assert_eq!(select_neoforge_version(&versions, "latest").as_deref(), Some("21.4.124"));
+    }
+
+    #[test]
+    fn picks_newest_forge_promo_mc_version() {
+        let mut promos = HashMap::new();
+        promos.insert("1.20.1-recommended".to_string(), "47.3.0".to_string());
+        promos.insert("1.21.4-latest".to_string(), "54.0.1".to_string());
+        promos.insert("26.4.1-latest".to_string(), "63.0.1".to_string());
+        assert_eq!(newest_forge_promo_mc_version(&promos).as_deref(), Some("26.4.1"));
+    }
+
+    #[test]
+    fn replaces_unix_and_win_loader_args() {
+        let args = vec![
+            "-Xms1024M".to_string(),
+            "@libraries/net/neoforged/neoforge/26.4.0.34-beta/win_args.txt".to_string(),
+            "nogui".to_string(),
+        ];
+        let updated = replace_loader_args_arg(
+            &args,
+            "@libraries/net/neoforged/neoforge/",
+            "libraries/net/neoforged/neoforge/26.4.1.5-beta/win_args.txt",
+        )
+        .unwrap();
+        assert_eq!(
+            updated[1],
+            "@libraries/net/neoforged/neoforge/26.4.1.5-beta/win_args.txt"
+        );
+    }
+
+    #[test]
+    fn detects_horizon_foreground_launch() {
+        let dir = TempDir::new().unwrap();
+        let bin_name = if cfg!(windows) {
+            "horizon-server.exe"
+        } else {
+            "horizon-server"
+        };
+        std::fs::write(dir.path().join(bin_name), b"").unwrap();
+        let (exe, args) = detect_server_launch(dir.path());
+        assert!(exe.ends_with(bin_name));
+        assert_eq!(args, vec!["run", "--dir", "."]);
+    }
 }

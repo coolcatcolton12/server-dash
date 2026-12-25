@@ -136,8 +136,26 @@ struct FabricGameVersion {
 }
 
 #[derive(Debug, Deserialize)]
-struct GithubRelease {
-    tag_name: String,
+struct HorizonDistEnvelope {
+    payload: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct HorizonDistPayload {
+    #[serde(default)]
+    tags: Vec<HorizonDistTag>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HorizonDistTag {
+    tag: String,
+    #[serde(default)]
+    files: Vec<HorizonDistFile>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HorizonDistFile {
+    name: String,
 }
 
 fn api_err(status: StatusCode, msg: impl Into<String>) -> Response {
@@ -583,7 +601,7 @@ pub async fn loader_versions(
         "horizon" => {
             let resp = state
                 .http
-                .get("https://api.github.com/repos/Far-Beyond-Dev/Horizon/releases?per_page=10")
+                .get("https://dl.playhorizon.dev/dist/releases.json")
                 .header(header::USER_AGENT, USER_AGENT)
                 .timeout(EXTERNAL_TIMEOUT)
                 .send()
@@ -591,11 +609,33 @@ pub async fn loader_versions(
 
             if let Ok(r) = resp {
                 if r.status().is_success() {
-                    if let Ok(releases) = r.json::<Vec<GithubRelease>>().await {
-                        let tags: Vec<String> =
-                            releases.into_iter().map(|rel| rel.tag_name).collect();
-                        if !tags.is_empty() {
-                            return Json(tags).into_response();
+                    if let Ok(env) = r.json::<HorizonDistEnvelope>().await {
+                        if let Ok(decoded) = shared::decode_base64(&env.payload) {
+                            if let Ok(payload) =
+                                serde_json::from_slice::<HorizonDistPayload>(&decoded)
+                            {
+                                let tags: Vec<String> = payload
+                                    .tags
+                                    .into_iter()
+                                    .filter(|t| {
+                                        !t.tag.starts_with("launcher@")
+                                            && !t.tag.starts_with("sdk-")
+                                            && t.files.iter().any(|f| {
+                                                let lower = f.name.to_ascii_lowercase();
+                                                !lower.contains("launcher")
+                                                    && !lower.contains("source")
+                                                    && (lower.ends_with(".tar.gz")
+                                                        || lower.ends_with(".zip"))
+                                                    && lower.starts_with("horizon")
+                                            })
+                                    })
+                                    .map(|t| t.tag)
+                                    .take(30)
+                                    .collect();
+                                if !tags.is_empty() {
+                                    return Json(tags).into_response();
+                                }
+                            }
                         }
                     }
                 }

@@ -1,60 +1,68 @@
 <!DOCTYPE html>
-<html lang="en" class="dark">
+<html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Initial Setup — Server Dash</title>
-  <link rel="stylesheet" href="/styles.css" />
-  <script src="https://cdn.tailwindcss.com"></script>
-  <script src="/tailwind-config.js"></script>
-  <script src="/auth.js" defer></script>
+
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+
+  <link rel="stylesheet" href="/css/theme.css" />
+  <link rel="stylesheet" href="/css/components.css" />
+  <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js" defer></script>
 </head>
-<body class="bg-canvas text-slate-200 font-sans antialiased min-h-screen flex items-center justify-center p-4">
-  <div class="w-full max-w-md bg-panel border border-borderline rounded-xl shadow-2xl p-6 space-y-5">
-    <div>
-      <h1 class="text-xl font-semibold text-white">Create Admin Account</h1>
-      <p class="text-sm text-slate-400 mt-1">
-        First-time setup. Once created, setup is permanently locked.
-      </p>
+<body class="auth-body">
+  <main class="auth-card fade-in">
+    <div class="auth-brand">
+      <div class="auth-logo">
+        <i data-lucide="shield-check" width="22" height="22"></i>
+      </div>
+      <div>
+        <h1 style="margin:0; font-size:18px; font-weight:700;">Initial Setup</h1>
+        <p class="text-muted" style="margin:2px 0 0; font-size:12.5px;">Create the administrator account to lock setup</p>
+      </div>
     </div>
 
-    <div id="auth-error" class="hidden rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-sm text-red-300"></div>
+    <div id="auth-error" class="auth-alert hidden" role="alert"></div>
 
-    <form id="setup-form" class="space-y-4">
-      <div>
-        <label for="username" class="block text-sm font-medium text-slate-300 mb-1">Username</label>
+    <form id="setup-form" style="display:flex; flex-direction:column; gap:14px;">
+      <div class="form-group">
+        <label class="form-label" for="username">Admin Username</label>
         <input
           id="username"
           name="username"
           type="text"
+          class="input"
           autocomplete="username"
-          required
-          class="w-full rounded-lg bg-canvas border border-borderline px-3 py-2 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500"
           placeholder="admin"
+          required
         />
       </div>
 
-      <div>
-        <label for="password" class="block text-sm font-medium text-slate-300 mb-1">Password</label>
+      <div class="form-group">
+        <label class="form-label" for="password">Password</label>
         <input
           id="password"
           name="password"
           type="password"
+          class="input"
           autocomplete="new-password"
           minlength="8"
-          required
-          class="w-full rounded-lg bg-canvas border border-borderline px-3 py-2 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500"
           placeholder="At least 8 characters"
+          required
         />
+        <span class="form-hint">Minimum 8 characters. You can register a WebAuthn Passkey after signing in.</span>
       </div>
 
-      <button
-        type="submit"
-        class="w-full rounded-lg bg-emerald-600 hover:bg-emerald-500 px-4 py-2 text-sm font-medium text-white transition-colors"
-      >
-        Complete Setup
+      <button id="setup-submit-btn" type="submit" class="btn btn-primary" style="width:100%; height:38px;">
+        <i data-lucide="check-circle" width="16" height="16"></i>
+        <span>Create Admin Account</span>
       </button>
     </form>
-  </div>
+  </main>
+
+  <script type="module" src="/js/auth-page.js"></script>
 </body>
 </html>

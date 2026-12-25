@@ -1,113 +1,83 @@
 <!DOCTYPE html>
-<html lang="en" class="dark">
+<html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MCControl — Multi-Node Server Dashboard</title>
+  <title>Server Dash — Multi-Node Control Plane</title>
 
-  <!-- Google Fonts: Roboto & JetBrains Mono -->
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Roboto:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
 
-  <!-- Tailwind CSS -->
-  <script src="https://cdn.tailwindcss.com"></script>
-  <script src="/tailwind-config.js"></script>
+  <link rel="stylesheet" href="/css/theme.css" />
+  <link rel="stylesheet" href="/css/layout.css" />
+  <link rel="stylesheet" href="/css/components.css" />
+  <link rel="stylesheet" href="/css/explorer.css" />
 
-  <!-- Lucide Icons -->
-  <script src="https://unpkg.com/lucide@latest"></script>
-
-  <!-- Chart.js -->
-  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
-
-  <link rel="stylesheet" href="/styles.css" />
+  <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js" defer></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js" defer></script>
 </head>
-<body class="bg-canvas text-slate-200 font-sans antialiased h-screen w-screen overflow-hidden flex selection:bg-emerald-500/30 selection:text-emerald-200">
-
-  <!-- ===================================================================== -->
-  <!-- FAR-LEFT VERTICAL SERVER RAIL                                         -->
-  <!-- ===================================================================== -->
-  <aside id="server-rail" class="w-16 shrink-0 bg-[#0a0d12] border-r border-borderline flex flex-col items-center py-3 gap-2 z-30 select-none">
-    <button
-      id="btn-overview"
-      onclick="selectOverview()"
-      title="Fleet Overview"
-      class="group relative w-11 h-11 rounded-xl flex items-center justify-center transition-all duration-150 border border-transparent hover:bg-elevated text-slate-400 hover:text-white"
-    >
-      <i data-lucide="layout-grid" class="w-5 h-5"></i>
+<body class="app-body">
+  <!-- Far-left server navigation rail -->
+  <aside id="server-rail" class="server-rail" aria-label="Server navigation">
+    <button id="btn-overview" class="rail-btn" title="Fleet Overview" data-action="overview">
+      <i data-lucide="layout-grid" width="20" height="20"></i>
       <span class="sr-only">Fleet Overview</span>
     </button>
 
-    <div class="w-8 h-px bg-borderline my-1"></div>
+    <div class="rail-divider"></div>
 
-    <div id="rail-servers" class="flex-1 flex flex-col items-center gap-2.5 overflow-y-auto w-full px-2 py-0.5"></div>
+    <div id="rail-servers" class="rail-servers"></div>
 
-    <div class="w-8 h-px bg-borderline my-1"></div>
+    <div class="rail-divider"></div>
 
-    <button
-      onclick="openCommandPalette()"
-      title="Global Command Palette (Ctrl+K)"
-      class="w-11 h-11 rounded-xl bg-panel hover:bg-elevated border border-borderline text-slate-400 hover:text-white flex items-center justify-center transition-all duration-150"
-    >
-      <i data-lucide="command" class="w-4 h-4"></i>
+    <button id="btn-palette" class="rail-btn rail-btn-subtle" title="Command Palette (Ctrl+K)" data-action="palette">
+      <i data-lucide="command" width="18" height="18"></i>
+      <span class="sr-only">Command Palette</span>
     </button>
 
-    <button
-      onclick="openNewServerModal()"
-      title="Create / Import Server"
-      class="w-11 h-11 rounded-xl bg-panel hover:bg-emerald-500/15 border border-borderline hover:border-emerald-500/50 text-slate-400 hover:text-emerald-400 flex items-center justify-center transition-all duration-150"
-    >
-      <i data-lucide="plus" class="w-5 h-5"></i>
+    <button id="btn-create-server" class="rail-btn rail-btn-subtle rail-btn-create" title="Create or Import Server" data-action="create-server">
+      <i data-lucide="plus" width="20" height="20"></i>
+      <span class="sr-only">Create Server</span>
     </button>
   </aside>
 
-  <!-- ===================================================================== -->
-  <!-- MAIN APPLICATION SHELL                                                -->
-  <!-- ===================================================================== -->
-  <div class="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
-    <header id="top-header" class="h-14 shrink-0 bg-panel border-b border-borderline px-4 flex items-center justify-between gap-3 z-20"></header>
-    <nav id="server-subnav" class="hidden h-11 shrink-0 bg-[#12171e] border-b border-borderline px-4 items-center gap-1 overflow-x-auto z-10"></nav>
-    <main id="main-content" class="flex-1 min-h-0 overflow-hidden relative bg-canvas"></main>
+  <!-- Main application shell -->
+  <div class="app-shell">
+    <header id="top-header" class="top-header"></header>
+    <nav id="server-subnav" class="server-subnav hidden" aria-label="Server views"></nav>
+    <main id="main-content" class="main-content"></main>
   </div>
 
-  <!-- CONTEXT MENU (FILE EXPLORER) -->
-  <div id="file-context-menu" class="hidden fixed z-50 w-52 bg-elevated border border-borderline rounded-lg shadow-2xl py-1.5 text-sm text-slate-200"></div>
+  <!-- Context menu (File Explorer) -->
+  <div id="file-context-menu" class="context-menu hidden" role="menu"></div>
 
-  <!-- MODAL OVERLAY -->
-  <div id="modal-overlay" onclick="if(event.target===this) closeModal()" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4">
-    <div id="modal-box" class="bg-panel border border-borderline rounded-xl shadow-2xl w-full max-w-lg max-h-[90vh] overflow-y-auto"></div>
+  <!-- Modal overlay -->
+  <div id="modal-overlay" class="overlay-backdrop hidden" role="dialog" aria-modal="true">
+    <div id="modal-box" class="modal-box"></div>
   </div>
 
-  <!-- GLOBAL COMMAND PALETTE (Ctrl+K) -->
-  <div id="palette-overlay" onclick="if(event.target===this) closeCommandPalette()" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-start justify-center pt-20 p-4">
-    <div class="bg-panel border border-borderline rounded-xl shadow-2xl w-full max-w-xl overflow-hidden flex flex-col">
-      <div class="flex items-center gap-2.5 px-4 py-3 border-b border-borderline bg-[#12171e]">
-        <i data-lucide="search" class="w-4 h-4 text-emerald-400 shrink-0"></i>
+  <!-- Global command palette (Ctrl+K) -->
+  <div id="palette-overlay" class="overlay-backdrop palette-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="palette-box">
+      <div class="palette-head">
+        <i data-lucide="search" width="16" height="16" class="text-accent"></i>
         <input
           id="palette-input"
+          class="palette-input"
           type="text"
           autocomplete="off"
-          placeholder="Jump to server, node action, or tab..."
-          oninput="renderCommandPaletteResults()"
-          onkeydown="handlePaletteKeydown(event)"
-          class="flex-1 bg-transparent text-sm text-white placeholder-slate-500 focus:outline-none"
+          placeholder="Jump to server, view, or action..."
         />
-        <kbd class="px-1.5 py-0.5 text-[10px] font-mono bg-canvas border border-borderline rounded text-slate-400">ESC</kbd>
+        <kbd>ESC</kbd>
       </div>
-      <div id="palette-results" class="max-h-80 overflow-y-auto py-1.5"></div>
+      <div id="palette-results" class="palette-results"></div>
     </div>
   </div>
 
-  <!-- TOAST STACK -->
-  <div id="toast-container" class="fixed bottom-4 right-4 z-50 flex flex-col gap-2 pointer-events-none max-w-sm w-full"></div>
+  <!-- Toast notifications -->
+  <div id="toast-container" class="toast-stack" aria-live="polite"></div>
 
-  <!-- ===================================================================== -->
-  <!-- APPLICATION MODULES (STRICT LOAD ORDER)                               -->
-  <!-- ===================================================================== -->
-  <script src="/api.js" defer></script>
-  <script src="/views-mesh.js" defer></script>
-  <script src="/views-files.js" defer></script>
-  <script src="/views-mods.js" defer></script>
-  <script src="/app.js" defer></script>
+  <script type="module" src="/js/main.js"></script>
 </body>
 </html>

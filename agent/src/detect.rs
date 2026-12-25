@@ -26,8 +26,9 @@ pub fn detect_server_metadata(
     let mut meta = DetectedMetadata::default();
 
     let (prop_port, prop_max_players) = parse_server_properties(&working_dir.join("server.properties"));
-    meta.port = prop_port.or_else(|| parse_server_toml_port(&working_dir.join("server.toml")));
-    meta.max_players = prop_max_players;
+    let (toml_port, toml_max_players) = parse_server_toml(&working_dir.join("server.toml"));
+    meta.port = prop_port.or(toml_port);
+    meta.max_players = prop_max_players.or(toml_max_players);
 
     let expanded_tokens = expand_args(working_dir, args);
     for tok in &expanded_tokens {
@@ -130,36 +131,66 @@ fn parse_server_properties(path: &Path) -> (Option<u16>, Option<u32>) {
     (port, max_players)
 }
 
-fn parse_server_toml_port(path: &Path) -> Option<u16> {
-    let content = std::fs::read_to_string(path).ok()?;
+fn parse_server_toml(path: &Path) -> (Option<u16>, Option<u32>) {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return (None, None);
+    };
+    let mut port = None;
+    let mut max_players = None;
+
     if let Ok(val) = toml::from_str::<toml::Value>(&content) {
         if let Some(p) = val.get("port").and_then(|v| v.as_integer()) {
-            if let Ok(port) = u16::try_from(p) {
-                return Some(port);
+            if let Ok(parsed) = u16::try_from(p) {
+                port = Some(parsed);
+            }
+        }
+        if let Some(m) = val.get("max_players").and_then(|v| v.as_integer()) {
+            if let Ok(parsed) = u32::try_from(m) {
+                max_players = Some(parsed);
             }
         }
         if let Some(table) = val.as_table() {
             for (_, v) in table {
-                if let Some(p) = v.get("port").and_then(|p| p.as_integer()) {
-                    if let Ok(port) = u16::try_from(p) {
-                        return Some(port);
+                if port.is_none() {
+                    if let Some(p) = v.get("port").and_then(|p| p.as_integer()) {
+                        if let Ok(parsed) = u16::try_from(p) {
+                            port = Some(parsed);
+                        }
+                    }
+                }
+                if max_players.is_none() {
+                    if let Some(m) = v.get("max_players").and_then(|m| m.as_integer()) {
+                        if let Ok(parsed) = u32::try_from(m) {
+                            max_players = Some(parsed);
+                        }
                     }
                 }
             }
         }
     }
 
-    for raw_line in content.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if let Some((k, v)) = line.split_once('=') {
-            if k.trim() == "port" {
-                if let Ok(port) = v.trim().parse::<u16>() {
-                    return Some(port);
+    if port.is_none() || max_players.is_none() {
+        for raw_line in content.lines() {
+            let line = raw_line.split('#').next().unwrap_or("").trim();
+            if let Some((k, v)) = line.split_once('=') {
+                match k.trim() {
+                    "port" if port.is_none() => {
+                        if let Ok(parsed) = v.trim().parse::<u16>() {
+                            port = Some(parsed);
+                        }
+                    }
+                    "max_players" if max_players.is_none() => {
+                        if let Ok(parsed) = v.trim().parse::<u32>() {
+                            max_players = Some(parsed);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
     }
-    None
+
+    (port, max_players)
 }
 
 fn list_root_filenames_lower(working_dir: &Path) -> Vec<String> {
@@ -640,7 +671,11 @@ mod tests {
     fn falls_back_to_server_toml_and_logs() {
         let dir = TempDir::new().unwrap();
         std::fs::write(dir.path().join("horizon-server"), b"").unwrap();
-        std::fs::write(dir.path().join("server.toml"), "port = 25570\n").unwrap();
+        std::fs::write(
+            dir.path().join("server.toml"),
+            "[server]\nport = 25570\nmax_players = 32\n",
+        )
+        .unwrap();
         std::fs::create_dir_all(dir.path().join("logs")).unwrap();
         std::fs::write(
             dir.path().join("logs/latest.log"),
@@ -651,6 +686,7 @@ mod tests {
         let meta = detect_server_metadata(dir.path(), "./horizon-server", &[]);
         assert_eq!(meta.loader.as_deref(), Some("horizon"));
         assert_eq!(meta.port, Some(25570));
+        assert_eq!(meta.max_players, Some(32));
         assert_eq!(meta.version.as_deref(), Some("26.4.1"));
     }
 }
