@@ -17,7 +17,7 @@ import {
   confirmDialog,
   refreshIcons,
 } from './ui.js';
-import { renderOverview } from './views/overview.js';
+import { renderOverview, updateOverviewLive } from './views/overview.js';
 import { renderConsoleView, disconnectConsole } from './views/console.js';
 import { renderPerformanceView, destroyPerformanceCharts, updatePerformanceLive } from './views/performance.js';
 import { renderFilesView } from './views/files.js';
@@ -33,6 +33,7 @@ const SERVER_TABS = [
 ];
 
 export function renderServerRail(ctx) {
+  lastRailSig = railSignature();
   const overviewBtn = document.getElementById('btn-overview');
   if (overviewBtn) {
     overviewBtn.classList.toggle('active', state.activeServerKey === null);
@@ -63,6 +64,7 @@ export function renderServerRail(ctx) {
 }
 
 export function renderHeader(ctx) {
+  lastHeaderSig = headerSignature();
   const header = document.getElementById('top-header');
   if (!header) return;
 
@@ -233,14 +235,36 @@ export function renderActiveView(ctx) {
   }
 }
 
+let lastRailSig = null;
+let lastHeaderSig = null;
+
+function railSignature() {
+  return `${state.activeServerKey || ''}|${state.servers.map((s) => `${serverKey(s)}:${s.name}:${s.status}`).join(',')}`;
+}
+
+function headerSignature() {
+  const srv = getActiveServer();
+  if (!srv) return `overview|${state.auth.username || ''}`;
+  return `srv|${serverKey(srv)}|${srv.name}|${srv.status}|${srv.loader || ''}|${srv.version || ''}|${srv.port || ''}|${state.auth.username || ''}`;
+}
+
 export function updateLiveViewInPlace(ctx) {
-  renderServerRail(ctx);
-  renderHeader(ctx);
+  const rSig = railSignature();
+  if (rSig !== lastRailSig) {
+    lastRailSig = rSig;
+    renderServerRail(ctx);
+  }
+
+  const hSig = headerSignature();
+  if (hSig !== lastHeaderSig) {
+    lastHeaderSig = hSig;
+    renderHeader(ctx);
+  }
 
   const srv = getActiveServer();
   if (!srv) {
     const main = document.getElementById('main-content');
-    if (main) renderOverview(main, ctx);
+    if (main) updateOverviewLive(main, ctx);
     return;
   }
 
